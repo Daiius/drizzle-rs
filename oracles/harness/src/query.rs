@@ -1,13 +1,17 @@
-//! The `query` request: how a statement reads back the rows of one table
-//! whose columns lie in the database in any order.
+//! The `query` request: how a statement reads back the rows of a table whose
+//! columns lie in the database in any order.
 //!
-//! The table is declared once, with the macros, as `items (id, a, b, n, m)`.
-//! The request gives the order of its columns in the database, the rows it
-//! holds, and one statement: a `select`, or an `insert`, `update` or `delete`
-//! with `RETURNING`, reading every column through `()`, the table, or the
-//! tuple of its columns. The harness creates the table with plain SQL in that
-//! order, runs the statement through drizzle, and prints the rows it read and
-//! the rows the table holds afterwards, each row by column name.
+//! Two tables are declared once, with the macros: `items (id, a, b, n, m)` and
+//! `tags (id, item_id, label)`. The request gives the order of each table's
+//! columns in the database, the rows they hold, and one statement: a `select`
+//! of a shape (`plain`, through an alias, joined to `tags`, joined to itself,
+//! from a derived table, or a `UNION ALL`), or an `insert`, `update` or
+//! `delete` of `items` with `RETURNING`, reading through a target: `()`, the
+//! table, the tuple of every column, a tuple of some columns in another order,
+//! or a `FromRow` struct of some columns. The harness creates the tables with
+//! plain SQL in those orders, runs the statement through drizzle, and prints
+//! the rows it read and the rows `items` holds afterwards, each row by column
+//! name (a joined row as `{"left": .., "right": ..}`).
 
 use drizzle::core::expr::eq;
 use drizzle::sqlite::prelude::*;
@@ -25,9 +29,40 @@ pub struct Items {
     pub m: Option<String>,
 }
 
+#[SQLiteTable(name = "tags")]
+pub struct Tags {
+    #[column(primary)]
+    pub id: i64,
+    pub item_id: i64,
+    pub label: String,
+}
+
 #[derive(SQLiteSchema)]
 pub struct Schema {
     pub items: Items,
+    pub tags: Tags,
+}
+
+/// Some columns of `items`, under other names and in another order.
+#[derive(SQLiteFromRow, Debug, Default)]
+#[from(Items)]
+pub struct Picked {
+    #[column(Items::n)]
+    pub count: i64,
+    #[column(Items::b)]
+    pub label: String,
+    #[column(Items::id)]
+    pub key: i64,
+}
+
+pub struct ItTag;
+impl drizzle::core::Tag for ItTag {
+    const NAME: &'static str = "it";
+}
+
+pub struct DTag;
+impl drizzle::core::Tag for DTag {
+    const NAME: &'static str = "d";
 }
 
 #[derive(Deserialize, Clone)]
@@ -37,6 +72,13 @@ struct Row {
     b: String,
     n: i64,
     m: Option<String>,
+}
+
+#[derive(Deserialize, Clone)]
+struct TagRow {
+    id: i64,
+    item_id: i64,
+    label: String,
 }
 
 #[derive(Deserialize)]
@@ -57,13 +99,34 @@ enum Statement {
     },
 }
 
+fn plain() -> String {
+    "plain".to_string()
+}
+
+fn tags_order() -> Vec<String> {
+    vec!["id".into(), "item_id".into(), "label".into()]
+}
+
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Request {
     /// The columns of `items` in their order in the database.
     order: Vec<String>,
     rows: Vec<Row>,
+    /// The columns of `tags` in their order in the database.
+    #[serde(default = "tags_order")]
+    tags_order: Vec<String>,
+    #[serde(default)]
+    tags: Vec<TagRow>,
     statement: Statement,
-    /// `unit` (`()`), `table`, or `tuple` (every column, one by one).
+    /// A select's shape: `plain`, `alias`, `join`, `leftJoin`, `selfJoin`,
+    /// `derived`, `unionAll`, `derivedPartial` (`()` from a derived table of
+    /// `n`, `m`, `a`), `tagsLeftJoin` (`tags` left joined to `items`) or
+    /// `aliasLeftJoin` (`items AS it` left joined to `tags`).
+    #[serde(default = "plain")]
+    shape: String,
+    /// `unit` (`()`), `table`, `tuple` (every column, one by one), `partial`
+    /// (`n`, `m`, `a`) or `fromRow` ([`Picked`]).
     target: String,
 }
 
@@ -75,12 +138,34 @@ const DECLS: [(&str, &str); 5] = [
     ("m", "TEXT"),
 ];
 
-fn json_row(r: &SelectItems) -> Value {
+const TAG_DECLS: [(&str, &str); 3] = [
+    ("id", "INTEGER PRIMARY KEY"),
+    ("item_id", "INTEGER NOT NULL"),
+    ("label", "TEXT NOT NULL"),
+];
+
+fn item(r: &SelectItems) -> Value {
     json!({ "id": r.id, "a": r.a, "b": r.b, "n": r.n, "m": r.m })
 }
 
-fn json_tuple(r: &(i64, String, String, i64, Option<String>)) -> Value {
+fn tag(r: &SelectTags) -> Value {
+    json!({ "id": r.id, "item_id": r.item_id, "label": r.label })
+}
+
+fn whole(r: &(i64, String, String, i64, Option<String>)) -> Value {
     json!({ "id": r.0, "a": r.1, "b": r.2, "n": r.3, "m": r.4 })
+}
+
+fn partial(r: &(i64, Option<String>, String)) -> Value {
+    json!({ "n": r.0, "m": r.1, "a": r.2 })
+}
+
+fn picked(r: &Picked) -> Value {
+    json!({ "n": r.count, "b": r.label, "id": r.key })
+}
+
+fn pair(left: Value, right: Value) -> Value {
+    json!({ "left": left, "right": right })
 }
 
 fn stored(conn: &rusqlite::Connection) -> Value {
@@ -97,47 +182,229 @@ fn stored(conn: &rusqlite::Connection) -> Value {
     Value::Array(rows)
 }
 
+/// Runs `$q`, reading rows of type `$ty`, each printed by `$f`.
+macro_rules! all {
+    ($q:expr, $ty:ty, $f:expr) => {{
+        use drizzle::core::ToSQL;
+        let q = $q;
+        let sql = q.to_sql().sql().to_string();
+        let r: drizzle::Result<Vec<$ty>> = q.all();
+        (
+            sql,
+            Some(r.map(|v| v.iter().map($f).collect::<Vec<Value>>())),
+        )
+    }};
+}
+
+/// `RETURNING` through each target.
 macro_rules! read {
     ($q:expr, $target:expr, $items:expr) => {{
-        use drizzle::core::ToSQL;
         match $target {
-            "unit" => {
-                let q = $q.returning(());
-                let sql = q.to_sql().sql().to_string();
-                let r: drizzle::Result<Vec<SelectItems>> = q.all();
-                (sql, r.map(|v| v.iter().map(json_row).collect::<Vec<_>>()))
-            }
-            "table" => {
-                let q = $q.returning($items);
-                let sql = q.to_sql().sql().to_string();
-                let r: drizzle::Result<Vec<SelectItems>> = q.all();
-                (sql, r.map(|v| v.iter().map(json_row).collect::<Vec<_>>()))
-            }
-            _ => {
-                let q = $q.returning(($items.id, $items.a, $items.b, $items.n, $items.m));
-                let sql = q.to_sql().sql().to_string();
-                let r: drizzle::Result<Vec<(i64, String, String, i64, Option<String>)>> = q.all();
-                (sql, r.map(|v| v.iter().map(json_tuple).collect::<Vec<_>>()))
-            }
+            "unit" => all!($q.returning(()), SelectItems, item),
+            "table" => all!($q.returning($items), SelectItems, item),
+            "tuple" => all!(
+                $q.returning(($items.id, $items.a, $items.b, $items.n, $items.m)),
+                (i64, String, String, i64, Option<String>),
+                whole
+            ),
+            "partial" => all!(
+                $q.returning(($items.n, $items.m, $items.a)),
+                (i64, Option<String>, String),
+                partial
+            ),
+            "fromRow" => all!($q.returning(Picked::Select), Picked, picked),
+            _ => (String::new(), None),
         }
     }};
 }
 
-pub fn run(req: &Request) -> Value {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    let decls: Vec<String> = req
-        .order
+type Read = (String, Option<drizzle::Result<Vec<Value>>>);
+
+fn select(db: &Drizzle<Schema>, items: Items, tags: Tags, shape: &str, target: &str) -> Read {
+    match (shape, target) {
+        ("plain", "unit") => all!(db.select(()).from(items), SelectItems, item),
+        ("plain", "table") => all!(db.select(items).from(items), SelectItems, item),
+        ("plain", "tuple") => all!(
+            db.select((items.id, items.a, items.b, items.n, items.m))
+                .from(items),
+            (i64, String, String, i64, Option<String>),
+            whole
+        ),
+        ("plain", "partial") => all!(
+            db.select((items.n, items.m, items.a)).from(items),
+            (i64, Option<String>, String),
+            partial
+        ),
+        ("plain", "fromRow") => all!(db.select(Picked::Select).from(items), Picked, picked),
+
+        ("alias", _) => {
+            let it = Items::alias::<ItTag>();
+            match target {
+                "unit" => all!(db.select(()).from(it), SelectItems, item),
+                "table" => all!(db.select(it).from(it), SelectItems, item),
+                "tuple" => all!(
+                    db.select((it.id, it.a, it.b, it.n, it.m)).from(it),
+                    (i64, String, String, i64, Option<String>),
+                    whole
+                ),
+                "partial" => all!(
+                    db.select((it.n, it.m, it.a)).from(it),
+                    (i64, Option<String>, String),
+                    partial
+                ),
+                _ => (String::new(), None),
+            }
+        }
+
+        ("join", "unit") => all!(
+            db.select(())
+                .from(items)
+                .inner_join((tags, eq(tags.item_id, items.id))),
+            (SelectItems, SelectTags),
+            |(l, r): &(SelectItems, SelectTags)| pair(item(l), tag(r))
+        ),
+        ("join", "partial") => all!(
+            db.select((items.n, items.m, items.a))
+                .from(items)
+                .inner_join((tags, eq(tags.item_id, items.id))),
+            (i64, Option<String>, String),
+            partial
+        ),
+        ("leftJoin", "unit") => all!(
+            db.select(())
+                .from(items)
+                .left_join((tags, eq(tags.item_id, items.id))),
+            (SelectItems, Option<SelectTags>),
+            |(l, r): &(SelectItems, Option<SelectTags>)| pair(
+                item(l),
+                r.as_ref().map_or(Value::Null, tag)
+            )
+        ),
+        ("selfJoin", "unit") => {
+            let it = Items::alias::<ItTag>();
+            all!(
+                db.select(())
+                    .from(items)
+                    .inner_join((it, eq(it.id, items.id))),
+                (SelectItems, SelectItems),
+                |(l, r): &(SelectItems, SelectItems)| pair(item(l), item(r))
+            )
+        }
+
+        ("derived", _) => {
+            let d = db.select(()).from(items).alias(DTag);
+            match target {
+                "unit" => all!(db.select(()).from(d), SelectItems, item),
+                "tuple" => {
+                    let f = d.fields();
+                    all!(
+                        db.select((f.id, f.a, f.b, f.n, f.m)).from(d.clone()),
+                        (i64, String, String, i64, Option<String>),
+                        whole
+                    )
+                }
+                "table" => {
+                    let f = d.fields();
+                    all!(db.select(f).from(d.clone()), SelectItems, item)
+                }
+                "partial" => {
+                    let f = d.fields();
+                    all!(
+                        db.select((f.n, f.m, f.a)).from(d.clone()),
+                        (i64, Option<String>, String),
+                        partial
+                    )
+                }
+                _ => (String::new(), None),
+            }
+        }
+
+        ("derivedPartial", "unit") => {
+            let d = db
+                .select((items.n, items.m, items.a))
+                .from(items)
+                .alias(DTag);
+            all!(
+                db.select(()).from(d),
+                (i64, Option<String>, String),
+                partial
+            )
+        }
+        ("tagsLeftJoin", "unit") => all!(
+            db.select(())
+                .from(tags)
+                .left_join((items, eq(items.id, tags.item_id))),
+            (SelectTags, Option<SelectItems>),
+            |(l, r): &(SelectTags, Option<SelectItems>)| pair(
+                tag(l),
+                r.as_ref().map_or(Value::Null, item)
+            )
+        ),
+        ("aliasLeftJoin", "unit") => {
+            let it = Items::alias::<ItTag>();
+            all!(
+                db.select(())
+                    .from(it)
+                    .left_join((tags, eq(tags.item_id, it.id))),
+                (SelectItems, Option<SelectTags>),
+                |(l, r): &(SelectItems, Option<SelectTags>)| pair(
+                    item(l),
+                    r.as_ref().map_or(Value::Null, tag)
+                )
+            )
+        }
+        ("unionAll", _) => match target {
+            "unit" => all!(
+                db.select(())
+                    .from(items)
+                    .union_all(db.select(()).from(items).r#where(eq(items.id, 1))),
+                SelectItems,
+                item
+            ),
+            "table" => all!(
+                db.select(items)
+                    .from(items)
+                    .union_all(db.select(items).from(items).r#where(eq(items.id, 1))),
+                SelectItems,
+                item
+            ),
+            "partial" => all!(
+                db.select((items.n, items.m, items.a))
+                    .from(items)
+                    .union_all(
+                        db.select((items.n, items.m, items.a))
+                            .from(items)
+                            .r#where(eq(items.id, 1))
+                    ),
+                (i64, Option<String>, String),
+                partial
+            ),
+            _ => (String::new(), None),
+        },
+
+        _ => (String::new(), None),
+    }
+}
+
+fn create(conn: &rusqlite::Connection, table: &str, order: &[String], decls: &[(&str, &str)]) {
+    let decls: Vec<String> = order
         .iter()
         .map(|c| {
-            let (_, t) = DECLS
+            let (_, t) = decls
                 .iter()
                 .find(|(n, _)| n == c)
-                .expect("a column of items");
+                .expect("a column of the table");
             format!("\"{c}\" {t}")
         })
         .collect();
-    conn.execute_batch(&format!("CREATE TABLE items ({});", decls.join(", ")))
+    conn.execute_batch(&format!("CREATE TABLE {table} ({});", decls.join(", ")))
         .unwrap();
+}
+
+pub fn run(req: &Request) -> Value {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    create(&conn, "items", &req.order, &DECLS);
+    create(&conn, "tags", &req.tags_order, &TAG_DECLS);
     for r in &req.rows {
         conn.execute(
             "INSERT INTO items (id, a, b, n, m) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -145,35 +412,17 @@ pub fn run(req: &Request) -> Value {
         )
         .unwrap();
     }
-    let (db, Schema { items }) = Drizzle::<Schema>::new(conn);
+    for t in &req.tags {
+        conn.execute(
+            "INSERT INTO tags (id, item_id, label) VALUES (?1, ?2, ?3)",
+            rusqlite::params![t.id, t.item_id, t.label],
+        )
+        .unwrap();
+    }
+    let (db, Schema { items, tags }) = Drizzle::<Schema>::new(conn);
     let target = req.target.as_str();
     let (sql, read) = match &req.statement {
-        Statement::Select => {
-            use drizzle::core::ToSQL;
-            match target {
-                "unit" => {
-                    let q = db.select(()).from(items);
-                    let sql = q.to_sql().sql().to_string();
-                    let r: drizzle::Result<Vec<SelectItems>> = q.all();
-                    (sql, r.map(|v| v.iter().map(json_row).collect::<Vec<_>>()))
-                }
-                "table" => {
-                    let q = db.select(items).from(items);
-                    let sql = q.to_sql().sql().to_string();
-                    let r: drizzle::Result<Vec<SelectItems>> = q.all();
-                    (sql, r.map(|v| v.iter().map(json_row).collect::<Vec<_>>()))
-                }
-                _ => {
-                    let q = db
-                        .select((items.id, items.a, items.b, items.n, items.m))
-                        .from(items);
-                    let sql = q.to_sql().sql().to_string();
-                    let r: drizzle::Result<Vec<(i64, String, String, i64, Option<String>)>> =
-                        q.all();
-                    (sql, r.map(|v| v.iter().map(json_tuple).collect::<Vec<_>>()))
-                }
-            }
-        }
+        Statement::Select => select(&db, items, tags, &req.shape, target),
         Statement::Insert { row } => {
             let v = InsertItems::new(row.a.clone(), row.b.clone(), row.n).with_id(row.id);
             match &row.m {
@@ -195,6 +444,9 @@ pub fn run(req: &Request) -> Value {
         Statement::Delete { id } => {
             read!(db.delete(items).r#where(eq(items.id, *id)), target, items)
         }
+    };
+    let Some(read) = read else {
+        return json!({ "setup": format!("no statement of shape {} through {target}", req.shape) });
     };
     let (result, rows) = match read {
         Ok(rows) => ("ok".to_string(), Value::Array(rows)),

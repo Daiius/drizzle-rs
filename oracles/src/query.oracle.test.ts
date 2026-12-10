@@ -18,13 +18,13 @@
 import { afterAll } from 'vitest'
 import { differs, oracleProperty, pass, type Observation, type Verdict } from '@tanstack/oracles'
 import { close, send } from './harness'
-import { COLUMNS, historyArb, model, resolve, TARGETS, type ColumnName, type Expected, type History, type Item, type Plan, type Target } from './queryModel'
+import { canonicalRows, COLUMNS, historyArb, model, resolve, SHAPES, TARGETS, type ColumnName, type Expected, type History, type Item, type Plan, type ReadRow, type Shape, type Target } from './queryModel'
 
 afterAll(close)
 
 interface QueryAnswer {
   readonly result?: string
-  readonly rows?: ReadonlyArray<Item> | null
+  readonly rows?: ReadonlyArray<ReadRow> | null
   readonly stored?: ReadonlyArray<Item>
   readonly sql?: string
 }
@@ -37,7 +37,7 @@ const tidyAll = (rows: ReadonlyArray<Item> | null | undefined) =>
 const driver = async (plan: Plan, observe: (checkpoint: string, value: unknown) => void) => {
   // The request's times are not observed, so that a history's trace is the same on every run.
   const a = await send<QueryAnswer>(plan)
-  observe('run', { setup: a.setup, result: a.result, rows: tidyAll(a.rows), stored: tidyAll(a.stored), sql: a.sql })
+  observe('run', { setup: a.setup, result: a.result, rows: a.rows ? canonicalRows(a.rows) : a.rows, stored: tidyAll(a.stored), sql: a.sql })
 }
 
 const answer = (o: ReadonlyArray<Observation>) => o.find((x) => x.checkpoint === 'run')?.value as (QueryAnswer & { setup?: string }) | undefined
@@ -53,6 +53,13 @@ const ITEMS: History['items'] = [
   { id: 2, a: 'r', b: 's', n: 2, m: 'p' },
   { id: 3, a: 's', b: 'p', n: 3, m: 'q' },
 ]
+const TAGS: History['tags'] = [
+  { id: 1, item_id: 1, label: 'p' },
+  { id: 2, item_id: 1, label: 'q' },
+  { id: 3, item_id: 4, label: 'r' },
+]
+/** Tags on item 1 twice, none on item 2, one on no item; `tags` columns in another order. */
+const TAGGED = { tagsOrder: ['label', 'item_id', 'id'] as History['tagsOrder'], tagCount: 3, tags: TAGS }
 const statement = (kind: History['statement']['kind'], id = 2): History['statement'] => ({
   kind,
   row: { id: 4, a: 'q', b: 'r', n: 3, m: 's' },
@@ -66,18 +73,27 @@ const constructed: Array<{ name: string; enters: string[]; build: () => History 
     TARGETS.map((target: Target) => ({
       name: `${kind} through ${target}, columns in another order`,
       enters: [`${kind} through ${target}`, 'columns in another order'],
-      build: (): History => ({ order: REORDERED, count: 2, items: ITEMS, statement: statement(kind), target }),
+      build: (): History => ({ order: REORDERED, count: 2, items: ITEMS, statement: statement(kind), target, ...TAGGED, shape: 'plain' }),
     })),
   ),
+  ...(Object.keys(SHAPES) as Shape[])
+    .filter((shape) => shape !== 'plain')
+    .flatMap((shape) =>
+      SHAPES[shape].map((target) => ({
+        name: `select ${shape} through ${target}, columns in another order`,
+        enters: [`select ${shape} through ${target}`, 'columns in another order'],
+        build: (): History => ({ order: REORDERED, count: 2, items: ITEMS, statement: statement('select'), target, ...TAGGED, shape }),
+      })),
+    ),
   {
     name: 'insert through unit, columns in their declared order',
     enters: ['insert through unit', 'columns in their declared order'],
-    build: () => ({ order: COLUMNS, count: 2, items: ITEMS, statement: statement('insert'), target: 'unit' }),
+    build: () => ({ order: COLUMNS, count: 2, items: ITEMS, statement: statement('insert'), target: 'unit', ...TAGGED, shape: 'plain' }),
   },
   {
     name: 'delete a row that is not there',
     enters: ['delete through unit', 'no row read'],
-    build: () => ({ order: REORDERED, count: 2, items: ITEMS, statement: statement('delete', 4), target: 'unit' }),
+    build: () => ({ order: REORDERED, count: 2, items: ITEMS, statement: statement('delete', 4), target: 'unit', ...TAGGED, shape: 'plain' }),
   },
 ]
 const STATES = [...new Set(constructed.flatMap((c) => c.enters))]
@@ -91,7 +107,7 @@ const check = (_p: Plan, o: ReadonlyArray<Observation>, e: Expected): Verdict =>
   return (
     differs('run', LAW, a?.setup, undefined, 'the harness answered') ??
     differs('run', LAW, a?.result, 'ok', 'result') ??
-    differs('run', LAW, a?.rows, e.read, 'the rows the statement read, in id order') ??
+    differs('run', LAW, a?.rows, e.read, 'the rows the statement read, in a fixed order') ??
     differs('run', LAW, a?.stored, e.stored, 'the rows the table holds afterwards, in id order') ??
     pass
   )
@@ -102,11 +118,11 @@ oracleProperty({
   owns: ['src/harness.ts'],
   law: {
     statement:
-      'For every order of the columns of a table in the database, rows it holds, and select, insert, update or delete that reads every column through (), the table, or the tuple of its columns, the statement succeeds, reads each row with the value of each column under that column\'s field (a select the rows held, an insert the row inserted, an update the rows changed, as changed, a delete the rows removed), and leaves the table holding the rows it wrote.',
+      'For every order of the columns of two tables in the database, rows they hold, and select (from the table, through an alias, joined inner or left to the other table, joined to itself, from a derived table of every column, or a UNION ALL), insert, update or delete that reads through (), the table, the tuple of every column, a tuple of some columns in another order, or a FromRow struct of some columns, the statement succeeds, reads each row with the value of each column under that column\'s field (a select the rows its shape gives, a joined row as both tables\' rows, a left join\'s unmatched row with none; an insert the row inserted, an update the rows changed, as changed, a delete the rows removed), and leaves the table holding the rows it wrote.',
     authority:
-      'the returning docs (sqlite/src/builder/insert.rs, update.rs, delete.rs): "Pass one column or expression, a tuple, or `()` for every column", "The row type is inferred like a SELECT\'s"; a table as the target is `SelectStar`, every column, as `()` is (procmacros/src/sqlite/table/alias.rs, `IntoSelectTarget`); decision by Daiji Yamashita (GitHub Daiius), 2026-12-10, after a report that `.returning(())` read values out of place once a column was added',
+      'the returning docs (sqlite/src/builder/insert.rs, update.rs, delete.rs): "Pass one column or expression, a tuple, or `()` for every column", "The row type is inferred like a SELECT\'s"; a table as the target is `SelectStar`, every column, as `()` is (procmacros/src/sqlite/table/alias.rs, `IntoSelectTarget`), and so are an aliased table and a derived table\'s fields; a join through `()` reads each table\'s row, `Option` on the nullable side of a left join (tests/sqlite/joins.rs); a FromRow struct reads the columns its fields name (`#[column(Table::col)]`); decision by Daiji Yamashita (GitHub Daiius), 2026-12-10, after a report that `.returning(())` read values out of place once a column was added',
     limits:
-      'SQLite (rusqlite) only; one table, `items (id INTEGER PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, n INTEGER NOT NULL, m TEXT)`, made with plain SQL in any column order, up to three rows; one statement, its WHERE on id. Row order is not compared. No joins, aliases or views.',
+      'SQLite (rusqlite) only; two tables, `items (id INTEGER PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, n INTEGER NOT NULL, m TEXT)` and `tags (id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL, label TEXT NOT NULL)`, made with plain SQL in any column order, up to three rows each; one statement, its WHERE on id; joins on `tags.item_id = items.id` or on the id; one derived table of every column; one UNION ALL. The shapes read through the targets that compile for them (`SHAPES`). Row order is not compared. No views, CTEs, nested derived tables, or joins of more than two sources.',
   },
   histories: { arbitrary: historyArb, states: STATES, runs: 50, fixedSeeds: [20261210], constructed },
   resolve,
