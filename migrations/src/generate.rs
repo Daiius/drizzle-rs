@@ -144,6 +144,10 @@ pub struct DataLoss {
     pub table: String,
     /// The dropped column, or `None` when the whole table is dropped.
     pub column: Option<String>,
+    /// The table's name in the database before the change, when the change
+    /// renames it (`table` is then its new name); [`count_sql`](Self::count_sql)
+    /// counts there.
+    pub table_before: Option<String>,
 }
 
 impl DataLoss {
@@ -161,9 +165,10 @@ impl DataLoss {
                 format!("\"{}\"", ident.replace('"', "\"\""))
             }
         };
+        let name = self.table_before.as_deref().unwrap_or(&self.table);
         let table = match &self.schema {
-            Some(schema) => format!("{}.{}", quote(schema), quote(&self.table)),
-            None => quote(&self.table),
+            Some(schema) => format!("{}.{}", quote(schema), quote(name)),
+            None => quote(name),
         };
         match &self.column {
             Some(column) => format!(
@@ -195,7 +200,7 @@ impl std::fmt::Display for DataLoss {
 }
 
 /// The tables and columns of `prev` that `current` no longer has, once the
-/// rename hints are applied.
+/// rename hints that the diff applies are applied.
 #[cfg_attr(
     feature = "schemata",
     schemata_macro::mutate("migrations::generate::data_loss")
@@ -261,58 +266,72 @@ fn data_loss(prev: &Snapshot, current: &Snapshot, renames: &RenameHints) -> Vec<
                 || matches!(prev, Snapshot::MySQL(_))
         }
     };
-    let rename_table = |table: &mut Table| {
+    let (prev_tables, prev_columns) = shape(prev);
+    let (tables, columns) = shape(current);
+    // A hint applies, as the diff applies it, only when it turns a drop and a
+    // create into a rename: `from` is gone and `to` is new. Any other hint is
+    // skipped (or refused under `strict_renames`) and renames nothing here.
+    let rename_table = |table: &Table| -> Table {
+        let mut out = table.clone();
         if let Some(hint) = renames
             .schema_renames
             .iter()
             .find(|hint| table.0.as_ref() == Some(&hint.from))
         {
-            table.0 = Some(hint.to.clone());
+            out.0 = Some(hint.to.clone());
         }
-        if let Some(hint) = renames
-            .table_renames
-            .iter()
-            .find(|hint| hint.from == table.1 && in_schema(hint.schema.as_ref(), &table.0))
-        {
-            table.1.clone_from(&hint.to);
+        if let Some(hint) = renames.table_renames.iter().find(|hint| {
+            hint.from == out.1
+                && in_schema(hint.schema.as_ref(), &out.0)
+                && !tables.contains(&out)
+                && tables.contains(&(out.0.clone(), hint.to.clone()))
+                && !prev_tables.contains(&(table.0.clone(), hint.to.clone()))
+        }) {
+            out.1.clone_from(&hint.to);
         }
+        out
+    };
+    let has_column = |list: &[(Table, String)], table: &Table, column: &str| {
+        list.iter().any(|(t, c)| t == table && c == column)
     };
 
-    let (mut prev_tables, mut prev_columns) = shape(prev);
-    let (tables, columns) = shape(current);
-    prev_tables.iter_mut().for_each(rename_table);
-    for (table, column) in &mut prev_columns {
-        rename_table(table);
-        if let Some(hint) = renames.column_renames.iter().find(|hint| {
-            hint.from == *column
-                && hint.table == table.1
-                && in_schema(hint.schema.as_ref(), &table.0)
-        }) {
-            column.clone_from(&hint.to);
-        }
-    }
-
     let dropped_tables = prev_tables
-        .into_iter()
-        .filter(|table| !tables.contains(table))
-        .map(|(schema, table)| DataLoss {
+        .iter()
+        .map(|table| (table, rename_table(table)))
+        .filter(|(_, renamed)| !tables.contains(renamed))
+        .map(|(table, (schema, name))| DataLoss {
             schema,
-            table,
+            table_before: (name != table.1).then(|| table.1.clone()),
+            table: name,
             column: None,
         });
-    let dropped_columns = prev_columns
-        .into_iter()
-        .filter(|(table, column)| {
-            tables.contains(table)
-                && !columns
+    let dropped_columns = prev_columns.iter().filter_map(|(table, column)| {
+        let renamed = rename_table(table);
+        if !tables.contains(&renamed) {
+            return None;
+        }
+        let applies = |hint: &&ColumnRenameHint| {
+            hint.from == *column
+                && hint.table == renamed.1
+                && in_schema(hint.schema.as_ref(), &renamed.0)
+                && !has_column(&columns, &renamed, column)
+                && has_column(&columns, &renamed, &hint.to)
+                && !prev_columns
                     .iter()
-                    .any(|kept| kept.0 == *table && kept.1 == *column)
+                    .any(|(t, c)| *t == *table && *c == hint.to)
+        };
+        let name = renames
+            .column_renames
+            .iter()
+            .find(applies)
+            .map_or_else(|| column.clone(), |hint| hint.to.clone());
+        (!has_column(&columns, &renamed, &name)).then(|| DataLoss {
+            schema: renamed.0.clone(),
+            table_before: (renamed.1 != table.1).then(|| table.1.clone()),
+            table: renamed.1,
+            column: Some(name),
         })
-        .map(|((schema, table), column)| DataLoss {
-            schema,
-            table,
-            column: Some(column),
-        });
+    });
     dropped_tables.chain(dropped_columns).collect()
 }
 

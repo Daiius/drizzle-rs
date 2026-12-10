@@ -1024,18 +1024,21 @@ mod tests {
                     schema: None,
                     table: "logs".into(),
                     column: None,
+                    table_before: None,
                 },
                 DataLoss {
                     schema: None,
                     table: "accounts".into(),
                     column: Some("nickname".into()),
+                    table_before: Some("users".into()),
                 },
             ]
         );
         assert_eq!(plan.data_loss[0].to_string(), "table `logs`");
+        // Counted before the change, where the table still has its old name.
         assert_eq!(
             plan.data_loss[1].count_sql(drizzle_types::Dialect::SQLite),
-            r#"SELECT COUNT(*) FROM "accounts" WHERE "nickname" IS NOT NULL"#
+            r#"SELECT COUNT(*) FROM "users" WHERE "nickname" IS NOT NULL"#
         );
 
         // Renamed, not dropped: nothing is lost.

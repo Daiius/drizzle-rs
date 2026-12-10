@@ -5617,6 +5617,7 @@ mod tests {
             schema: None,
             table: table.to_string(),
             column: column.map(str::to_string),
+            table_before: None,
         }
     }
 
