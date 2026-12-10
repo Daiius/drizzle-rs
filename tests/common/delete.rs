@@ -234,9 +234,12 @@ macro_rules! shared_delete_returning_suite {
 
                 let stmt = db.delete(rows).r#where(eq(rows.id, 2)).returning(());
                 let sql = stmt.to_sql().sql();
+                // SQLite names the columns in their declared order, since the
+                // row is read by position; PostgreSQL keeps `*`.
                 assert!(
-                    sql.ends_with("RETURNING *"),
-                    "expected a trailing RETURNING *: {sql}"
+                    sql.ends_with("RETURNING *")
+                        || sql.ends_with(r#"RETURNING "id", "name", "age""#),
+                    "expected a trailing RETURNING of every column: {sql}"
                 );
 
                 let deleted: Vec<SelectSharedDeleteReturningRow> = stmt.all();

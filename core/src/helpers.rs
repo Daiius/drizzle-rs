@@ -47,22 +47,50 @@ pub const MYSQL_UNBOUNDED_LIMIT: &str = "9223372036854775807";
 /// Renders `SELECT <columns>`.
 ///
 /// When `columns` is empty and a table follows in `FROM`, rendering expands
-/// the projection into that table's columns.
+/// the projection into that table's columns. A table as `columns` selects
+/// every column of it, as `"table"."column"`, in their declared order.
 pub fn select<'a, Value, T>(columns: T) -> SQL<'a, Value>
 where
     Value: SQLParam,
     T: ToSQL<'a, Value>,
 {
-    SQL::from(Token::SELECT).append(columns.into_sql())
+    SQL::from(Token::SELECT).append(table_columns(columns.into_sql()))
 }
 
-/// Renders `SELECT DISTINCT <columns>`.
+/// Renders `SELECT DISTINCT <columns>`, like [`select`].
 pub fn select_distinct<'a, Value, T>(columns: T) -> SQL<'a, Value>
 where
     Value: SQLParam,
     T: ToSQL<'a, Value>,
 {
-    SQL::from_iter([Token::SELECT, Token::DISTINCT]).append(columns.into_sql())
+    SQL::from_iter([Token::SELECT, Token::DISTINCT]).append(table_columns(columns.into_sql()))
+}
+
+/// A projection that is one table, written as that table's columns: the row
+/// type reads every column in its declared order, which `"table"` alone (a
+/// column named like the table, or nothing) does not give. Any other
+/// projection, and a table whose columns are unknown, is returned unchanged.
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("core::helpers::table_columns")
+)]
+fn table_columns<'a, Value: SQLParam>(columns: SQL<'a, Value>) -> SQL<'a, Value> {
+    let [SQLChunk::Table(table)] = columns.chunks.as_slice() else {
+        return columns;
+    };
+    if table.column_names.is_empty() {
+        return columns;
+    }
+    let table = *table;
+    SQL::join(
+        table.column_names.iter().map(|name| {
+            SQL::empty()
+                .push(SQLChunk::Table(table))
+                .push(Token::DOT)
+                .push(SQLChunk::Ident(Cow::Borrowed(*name)))
+        }),
+        Token::COMMA,
+    )
 }
 
 /// Clauses found outside any parentheses of a query used as a set-operation

@@ -74,7 +74,7 @@ fn update_returning_star(db: &mut TestDb<SimpleSchema>) {
 
     assert_eq!(
         stmt.to_sql().sql(),
-        r#"UPDATE "simple" SET "name" = ? WHERE "simple"."id" = ? RETURNING *"#
+        r#"UPDATE "simple" SET "name" = ? WHERE "simple"."id" = ? RETURNING "id", "name""#
     );
 
     let rows: Vec<SelectSimple> = stmt.all();

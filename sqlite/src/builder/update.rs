@@ -374,7 +374,7 @@ impl<'a, S, T> UpdateBuilder<'a, S, UpdateWhereSet, T> {
         Columns: ToSQL<'a, SQLiteValue<'a>> + drizzle_core::IntoSelectTarget,
         Columns::Marker: drizzle_core::ResolveRow<T>,
     {
-        let returning_sql = crate::helpers::returning(columns);
+        let returning_sql = crate::helpers::returning(&self.sql, columns);
         UpdateBuilder {
             sql: self.sql.append(returning_sql),
             schema: PhantomData,

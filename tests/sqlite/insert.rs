@@ -215,7 +215,7 @@ fn insert_returning_star(db: &mut TestDb<SimpleSchema>) {
 
     assert_eq!(
         stmt.to_sql().sql(),
-        r#"INSERT INTO "simple" ("id", "name") VALUES (?, ?) RETURNING *"#
+        r#"INSERT INTO "simple" ("id", "name") VALUES (?, ?) RETURNING "id", "name""#
     );
 
     let rows: Vec<SelectSimple> = stmt.all();

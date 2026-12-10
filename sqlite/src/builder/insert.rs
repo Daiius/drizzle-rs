@@ -592,7 +592,8 @@ impl<'a, S, T> InsertBuilder<'a, S, InsertValuesSet, T> {
     /// Adds a RETURNING clause that reads columns of the inserted rows.
     ///
     /// Pass one column or expression, a tuple, or `()` for every column
-    /// (`RETURNING *`). Only columns of the target table may be used; other
+    /// (rendered as the table's columns by name, in their declared order, so
+    /// that the row reads them by name). Only columns of the target table may be used; other
     /// tables do not compile. The row type is inferred like a SELECT's.
     #[inline]
     pub fn returning<Columns, ScopeProof>(
@@ -606,7 +607,7 @@ impl<'a, S, T> InsertBuilder<'a, S, InsertValuesSet, T> {
         Columns: ToSQL<'a, SQLiteValue<'a>> + drizzle_core::IntoSelectTarget,
         Columns::Marker: drizzle_core::ResolveRow<T>,
     {
-        let returning_sql = crate::helpers::returning(columns);
+        let returning_sql = crate::helpers::returning(&self.sql, columns);
         InsertBuilder {
             sql: self.sql.append(returning_sql),
             schema: PhantomData,
@@ -638,7 +639,7 @@ impl<'a, S, T> InsertBuilder<'a, S, InsertOnConflictSet, T> {
         Columns: ToSQL<'a, SQLiteValue<'a>> + drizzle_core::IntoSelectTarget,
         Columns::Marker: drizzle_core::ResolveRow<T>,
     {
-        let returning_sql = crate::helpers::returning(columns);
+        let returning_sql = crate::helpers::returning(&self.sql, columns);
         InsertBuilder {
             sql: self.sql.append(returning_sql),
             schema: PhantomData,
@@ -701,7 +702,7 @@ impl<'a, S, T> InsertBuilder<'a, S, InsertDoUpdateSet, T> {
         Columns: ToSQL<'a, SQLiteValue<'a>> + drizzle_core::IntoSelectTarget,
         Columns::Marker: drizzle_core::ResolveRow<T>,
     {
-        let returning_sql = crate::helpers::returning(columns);
+        let returning_sql = crate::helpers::returning(&self.sql, columns);
         InsertBuilder {
             sql: self.sql.append(returning_sql),
             schema: PhantomData,
