@@ -149,7 +149,8 @@ drizzle_core::impl_join_helpers!(
     sql_type: SQL<'a, PostgresValue<'a>>,
 );
 
-/// Renders `SELECT DISTINCT ON (on) columns`.
+/// Renders `SELECT DISTINCT ON (on) columns`; a table as `columns`, as its
+/// columns (see [`drizzle_core::helpers::select`]).
 pub(crate) fn select_distinct_on<'a, On, Columns>(
     on: On,
     columns: Columns,
@@ -161,7 +162,7 @@ where
     SQL::from_iter([Token::SELECT, Token::DISTINCT, Token::ON, Token::LPAREN])
         .append(on.into_sql())
         .push(Token::RPAREN)
-        .append(columns.into_sql())
+        .append(drizzle_core::helpers::table_columns(columns.into_sql()))
 }
 
 //------------------------------------------------------------------------------
@@ -445,18 +446,15 @@ where
     columns_sql.parens().push(Token::VALUES).append(values_sql)
 }
 
-/// Renders `RETURNING columns`, or `RETURNING *` for an empty list.
-pub(crate) fn returning<'a, 'b, I>(columns: I) -> SQL<'a, PostgresValue<'a>>
+/// Renders `RETURNING columns`: see [`drizzle_core::helpers::returning`].
+pub(crate) fn returning<'a, 'b, I>(
+    statement: &SQL<'a, PostgresValue<'a>>,
+    columns: I,
+) -> SQL<'a, PostgresValue<'a>>
 where
     I: ToSQL<'a, PostgresValue<'a>>,
 {
-    let columns = columns.into_sql();
-    let columns = if columns.chunks.is_empty() {
-        SQL::from(Token::STAR)
-    } else {
-        columns
-    };
-    SQL::from(Token::RETURNING).append(columns)
+    drizzle_core::helpers::returning(statement, columns.into_sql())
 }
 
 //------------------------------------------------------------------------------

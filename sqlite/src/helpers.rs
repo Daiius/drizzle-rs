@@ -266,16 +266,7 @@ pub(crate) fn before_upsert<'a>(sql: SQL<'a, SQLiteValue<'a>>) -> SQL<'a, SQLite
     }
 }
 
-/// Renders `RETURNING columns`. Every column (`()`, or the table itself) is
-/// the target table's columns by name, in their declared order: the row is
-/// read in that order, and `RETURNING *` gives the table's order in the
-/// database, which differs once a column was added later or the table was
-/// made by an older schema. `statement` is the statement so far, whose first
-/// table is the target; `RETURNING *` remains when its columns are unknown.
-#[cfg_attr(
-    feature = "schemata",
-    schemata_macro::mutate("sqlite::helpers::returning")
-)]
+/// Renders `RETURNING columns`: see [`drizzle_core::helpers::returning`].
 pub(crate) fn returning<'a, 'b, I>(
     statement: &SQL<'a, SQLiteValue<'a>>,
     columns: I,
@@ -283,25 +274,5 @@ pub(crate) fn returning<'a, 'b, I>(
 where
     I: ToSQL<'a, SQLiteValue<'a>>,
 {
-    let columns = columns.into_sql();
-    let every_column = match columns.chunks.as_slice() {
-        [] => true,
-        [drizzle_core::SQLChunk::Table(_)] => true,
-        _ => false,
-    };
-    let columns = if every_column {
-        let target = statement.chunks.iter().find_map(|chunk| match chunk {
-            drizzle_core::SQLChunk::Table(table) => Some(table.column_names),
-            _ => None,
-        });
-        match target {
-            Some(names) if !names.is_empty() => {
-                SQL::join(names.iter().map(|name| SQL::ident(*name)), Token::COMMA)
-            }
-            _ => SQL::from(Token::STAR),
-        }
-    } else {
-        columns
-    };
-    SQL::from(Token::RETURNING).append(columns)
+    drizzle_core::helpers::returning(statement, columns.into_sql())
 }

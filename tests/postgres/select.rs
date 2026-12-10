@@ -1255,3 +1255,46 @@ fn count_is_selectable_as_a_column(db: &mut TestDb<SimpleComplexSchema>) {
     let rows: Vec<(i32, Option<i64>)> = per_name.all();
     assert_eq!(rows, [(1, Some(2)), (2, Some(0))]);
 }
+
+/// `()` and a table as the target of `RETURNING`, and a table as the target
+/// of `SELECT DISTINCT ON`, name the table's columns in their declared order:
+/// rows are read by position, and `*` gives the database's order.
+#[drizzle::test]
+fn every_column_is_named_in_returning_and_distinct_on(db: &mut TestDb<SimpleSchema>) {
+    let SimpleSchema { simple } = schema;
+
+    let stmt = db
+        .insert(simple)
+        .values([InsertSimple::new("alpha")])
+        .returning(());
+    assert_eq!(
+        stmt.to_sql().sql(),
+        r#"INSERT INTO "simple" ("name") VALUES ($1) RETURNING "id", "name""#
+    );
+    let rows: Vec<SelectSimple> = stmt.all();
+    assert_eq!(rows[0].name, "alpha");
+
+    let stmt = db
+        .update(simple)
+        .set(UpdateSimple::default().with_name("beta"))
+        .r#where(eq(simple.name, "alpha"))
+        .returning(simple);
+    assert!(
+        stmt.to_sql().sql().ends_with(r#"RETURNING "id", "name""#),
+        "{}",
+        stmt.to_sql().sql()
+    );
+    let rows: Vec<SelectSimple> = stmt.all();
+    assert_eq!(rows[0].name, "beta");
+
+    let stmt = db
+        .select_distinct_on(simple.name, simple)
+        .from(simple)
+        .order_by([asc(simple.name)]);
+    assert_eq!(
+        stmt.to_sql().sql(),
+        r#"SELECT DISTINCT ON ("simple"."name") "simple"."id", "simple"."name" FROM "simple" ORDER BY "simple"."name" ASC"#
+    );
+    let rows: Vec<SelectSimple> = stmt.all();
+    assert_eq!(rows[0].name, "beta");
+}

@@ -241,7 +241,7 @@ impl<'a, S, T> DeleteBuilder<'a, S, DeleteWhereSet, T> {
         Columns: ToSQL<'a, PostgresValue<'a>> + drizzle_core::IntoSelectTarget,
         Columns::Marker: drizzle_core::ResolveRow<T>,
     {
-        let returning_sql = crate::helpers::returning(columns);
+        let returning_sql = crate::helpers::returning(&self.sql, columns);
         DeleteBuilder {
             sql: self.sql.append(returning_sql),
             schema: PhantomData,

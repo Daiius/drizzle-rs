@@ -77,7 +77,7 @@ where
     feature = "schemata",
     schemata_macro::mutate("core::helpers::table_columns")
 )]
-fn table_columns<'a, Value: SQLParam>(columns: SQL<'a, Value>) -> SQL<'a, Value> {
+pub fn table_columns<'a, Value: SQLParam>(columns: SQL<'a, Value>) -> SQL<'a, Value> {
     let (table, alias) = match columns.chunks.as_slice() {
         [SQLChunk::Table(table)] => (*table, None),
         [
@@ -103,6 +103,42 @@ fn table_columns<'a, Value: SQLParam>(columns: SQL<'a, Value>) -> SQL<'a, Value>
         }),
         Token::COMMA,
     )
+}
+
+/// Renders `RETURNING columns` for `statement`, an INSERT, UPDATE or DELETE
+/// so far, whose first table is its target. Every column (`()`, or the table
+/// itself) is the target's columns by name, in their declared order: the row
+/// is read in that order, and `RETURNING *` gives the table's order in the
+/// database, which differs once a column was added later or the table was
+/// made by an older schema. `RETURNING *` remains when the target's columns
+/// are unknown.
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("core::helpers::returning")
+)]
+pub fn returning<'a, Value: SQLParam>(
+    statement: &SQL<'a, Value>,
+    columns: SQL<'a, Value>,
+) -> SQL<'a, Value> {
+    let every_column = matches!(columns.chunks.as_slice(), [] | [SQLChunk::Table(_)]);
+    let columns = if every_column {
+        let target = statement.chunks.iter().find_map(|chunk| match chunk {
+            SQLChunk::Table(table) => Some(table.column_names),
+            _ => None,
+        });
+        match target {
+            Some(names) if !names.is_empty() => SQL::join(
+                names
+                    .iter()
+                    .map(|name| SQL::empty().push(SQLChunk::Ident(Cow::Borrowed(*name)))),
+                Token::COMMA,
+            ),
+            _ => SQL::from(Token::STAR),
+        }
+    } else {
+        columns
+    };
+    SQL::from(Token::RETURNING).append(columns)
 }
 
 /// Clauses found outside any parentheses of a query used as a set-operation

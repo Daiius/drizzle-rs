@@ -877,7 +877,7 @@ impl<'a, S, T> InsertBuilder<'a, S, InsertValuesSet, T> {
         Columns: ToSQL<'a, PostgresValue<'a>> + drizzle_core::IntoSelectTarget,
         Columns::Marker: drizzle_core::ResolveRow<T>,
     {
-        let returning_sql = crate::helpers::returning(columns);
+        let returning_sql = crate::helpers::returning(&self.sql, columns);
         InsertBuilder {
             sql: self.sql.append(returning_sql),
             schema: PhantomData,
@@ -910,7 +910,7 @@ impl<'a, S, T> InsertBuilder<'a, S, InsertOnConflictSet, T> {
         Columns: ToSQL<'a, PostgresValue<'a>> + drizzle_core::IntoSelectTarget,
         Columns::Marker: drizzle_core::ResolveRow<T>,
     {
-        let returning_sql = crate::helpers::returning(columns);
+        let returning_sql = crate::helpers::returning(&self.sql, columns);
         InsertBuilder {
             sql: self.sql.append(returning_sql),
             schema: PhantomData,
@@ -972,7 +972,7 @@ impl<'a, S, T> InsertBuilder<'a, S, InsertDoUpdateSet, T> {
         Columns: ToSQL<'a, PostgresValue<'a>> + drizzle_core::IntoSelectTarget,
         Columns::Marker: drizzle_core::ResolveRow<T>,
     {
-        let returning_sql = crate::helpers::returning(columns);
+        let returning_sql = crate::helpers::returning(&self.sql, columns);
         InsertBuilder {
             sql: self.sql.append(returning_sql),
             schema: PhantomData,
