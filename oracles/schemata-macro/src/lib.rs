@@ -172,10 +172,12 @@ impl VisitMut for Rewriter {
                             let __r: bool = #r;
                             ::schemata::site(#id, __l #op __r, __l #mop __r)
                         }),
+                        // The mutated operation may overflow where the
+                        // original does not: see `schemata::site_checked`.
                         "arithmetic" => parse_quote!({
                             let __l = #l;
                             let __r = #r;
-                            ::schemata::site(#id, __l #op __r, __l #mop __r)
+                            ::schemata::site_checked(#id, __l #op __r, || __l #mop __r)
                         }),
                         _ => parse_quote!({
                             let __l = &(#l);

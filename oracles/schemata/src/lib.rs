@@ -6,9 +6,12 @@
 //!
 //! A site is either
 //!
-//! - eager (`site`): both the original and the mutated value are computed, so
-//!   a run with no mutant active records, per site, whether it was reached and
-//!   whether the mutant would have changed the value there (weak mutation); or
+//! - eager (`site`, `site_checked`): both the original and the mutated value
+//!   are computed, so a run with no mutant active records, per site, whether
+//!   it was reached and whether the mutant would have changed the value there
+//!   (weak mutation); `site_checked` computes the mutated value so that a
+//!   panic in it (an overflow) counts as infection instead of stopping the
+//!   run; or
 //! - lazy (`choose`): for expressions with effects, only the chosen branch
 //!   runs, so a run records only that the site was reached.
 //!
@@ -86,6 +89,47 @@ pub fn site<T: PartialEq>(id: u64, original: T, mutated: T) -> T {
     } else {
         original
     }
+}
+
+/// An eager site whose mutated value may panic where the original does not
+/// (an arithmetic mutant that overflows): with the mutant active, the mutated
+/// value, panic and all; otherwise the original, and the mutated value is
+/// computed only to record infection, a panic there counting as infected and
+/// printing nothing. Without this, a run with no mutant active panicked in
+/// code the original runs safely.
+#[inline]
+pub fn site_checked<T: PartialEq>(id: u64, original: T, mutated: impl FnOnce() -> T) -> T {
+    if ACTIVE.load(Ordering::Relaxed) == id {
+        if pass(id, true) {
+            return mutated();
+        }
+        return original;
+    }
+    let infected = quietly(mutated).is_none_or(|m| m != original);
+    pass(id, infected);
+    original
+}
+
+std::thread_local! {
+    static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, returning `None` when it panics, without the panic hook
+/// printing the panic.
+fn quietly<T>(f: impl FnOnce() -> T) -> Option<T> {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !QUIET.with(std::cell::Cell::get) {
+                previous(info);
+            }
+        }));
+    });
+    QUIET.with(|q| q.set(true));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok();
+    QUIET.with(|q| q.set(false));
+    result
 }
 
 /// A lazy site: whether to run the mutated branch.

@@ -178,7 +178,13 @@ harness = false
 [features]
 # Mutant schemata for the oracles in oracles/: compiles every mutant of the
 # SQLite push path in, chosen at run time. Never in a release build.
-schemata = ["dep:schemata", "dep:schemata-macro", "drizzle-migrations?/schemata"]
+schemata = [
+  "dep:schemata",
+  "dep:schemata-macro",
+  "drizzle-migrations?/schemata",
+  "drizzle-core/schemata",
+  "drizzle-sqlite?/schemata",
+]
 default = ["std"]
 
 # Standard library support (enabled by default)

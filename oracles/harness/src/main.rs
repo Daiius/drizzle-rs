@@ -24,6 +24,8 @@
 //! file to which the harness appends, on exit, the sites reached and infected
 //! and the most sites one request passed).
 
+mod query;
+
 use std::borrow::Cow;
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -801,13 +803,18 @@ fn main() {
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
         let line = line.unwrap();
-        let req: Request = serde_json::from_str(&line).expect("a request");
+        let value: Value = serde_json::from_str(&line).expect("a request");
         #[cfg(feature = "schemata")]
         schemata::begin_call();
         #[allow(unused_mut)]
-        let mut answer = match req.op.as_deref() {
-            Some("migrate") => run_migrate(&req),
-            _ => run(&req),
+        let mut answer = if value.get("op").and_then(Value::as_str) == Some("query") {
+            query::run(&serde_json::from_value(value).expect("a query request"))
+        } else {
+            let req: Request = serde_json::from_value(value).expect("a request");
+            match req.op.as_deref() {
+                Some("migrate") => run_migrate(&req),
+                _ => run(&req),
+            }
         };
         #[cfg(feature = "schemata")]
         {

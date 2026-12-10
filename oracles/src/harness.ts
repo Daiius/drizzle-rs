@@ -103,18 +103,23 @@ function harness(): ChildProcessWithoutNullStreams {
 }
 
 export function run(plan: Plan): Promise<Answer> {
+  return send<Answer>(plan)
+}
+
+/** Sends one request of any kind and returns the harness's answer, with the times it was sent and answered. */
+export function send<A extends object>(request: unknown): Promise<A & { setup?: string; sentAt?: number; answeredAt?: number }> {
   const proc = harness()
   const sentAt = Date.now()
-  return new Promise<Answer>((resolve) => {
+  return new Promise((resolve) => {
     const timer = setTimeout(() => {
-      resolve({ setup: `no answer within ${REQUEST_MS} ms` })
+      resolve({ setup: `no answer within ${REQUEST_MS} ms` } as A & { setup: string })
       proc.kill('SIGKILL')
     }, REQUEST_MS)
     waiting.push((line) => {
       clearTimeout(timer)
-      resolve({ ...(JSON.parse(line) as Answer), sentAt, answeredAt: Date.now() })
+      resolve({ ...(JSON.parse(line) as A), sentAt, answeredAt: Date.now() })
     })
-    proc.stdin.write(`${JSON.stringify(plan)}\n`)
+    proc.stdin.write(`${JSON.stringify(request)}\n`)
   })
 }
 

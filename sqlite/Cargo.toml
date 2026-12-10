@@ -10,6 +10,8 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+schemata = { path = "../oracles/schemata", optional = true }
+schemata-macro = { path = "../oracles/schemata-macro", optional = true }
 drizzle-core = { workspace = true, features = ["alloc"] }
 drizzle-types = { workspace = true, features = ["alloc"] }
 thiserror = { workspace = true }
@@ -43,6 +45,8 @@ const_format = { workspace = true }
 
 
 [features]
+# Mutant schemata for the oracles in oracles/ (see the root Cargo.toml).
+schemata = ["dep:schemata", "dep:schemata-macro"]
 default = ["std"]
 std = ["drizzle-core/std", "drizzle-types/std", "thiserror/std", "compact_str/std"]
 # Allocator support for no_std (forwarded features are always enabled since this

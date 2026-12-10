@@ -267,6 +267,10 @@ pub(crate) fn before_upsert<'a>(sql: SQL<'a, SQLiteValue<'a>>) -> SQL<'a, SQLite
 }
 
 /// Renders `RETURNING columns`, or `RETURNING *` when `columns` is empty.
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("sqlite::helpers::returning")
+)]
 pub(crate) fn returning<'a, 'b, I>(columns: I) -> SQL<'a, SQLiteValue<'a>>
 where
     I: ToSQL<'a, SQLiteValue<'a>>,

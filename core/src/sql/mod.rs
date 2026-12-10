@@ -789,6 +789,10 @@ impl<'a, V: SQLParam> SQL<'a, V> {
     ///
     /// The head is `SELECT`, `SELECT DISTINCT`, or `PostgreSQL`'s
     /// `SELECT DISTINCT ON (...)`.
+    #[cfg_attr(
+        feature = "schemata",
+        schemata_macro::mutate("core::sql::ends_select_head")
+    )]
     fn ends_select_head(&self, index: usize) -> bool {
         if !matches!(
             self.chunks.get(index + 1),
@@ -835,6 +839,10 @@ impl<'a, V: SQLParam> SQL<'a, V> {
     /// has no explicit column list: every column of the tables in the
     /// following `FROM` clause, or `*` for any other source.
     #[inline]
+    #[cfg_attr(
+        feature = "schemata",
+        schemata_macro::mutate("core::sql::write_select_columns")
+    )]
     pub(crate) fn write_select_columns(&self, buf: &mut impl core::fmt::Write, head_end: usize) {
         let chunks = self.chunks.get(head_end + 1..head_end + 3);
         match chunks {

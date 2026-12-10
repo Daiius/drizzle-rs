@@ -11,14 +11,14 @@
 // nothing.
 
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdirSync, readFileSync, readdirSync, existsSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, existsSync, writeFileSync, utimesSync } from 'node:fs'
 import path from 'node:path'
 
 const ROOT = path.resolve(import.meta.dirname, '..')
 const TARGET = path.join(ROOT, 'harness/target/schemata-build')
 const TABLE = path.join(TARGET, 'table')
 const BINARY = path.join(TARGET, 'debug/drizzle-oracle-harness')
-const ORACLES = ['src/push.oracle.test.ts', 'src/migrate.oracle.test.ts']
+const ORACLES = ['src/push.oracle.test.ts', 'src/migrate.oracle.test.ts', 'src/query.oracle.test.ts']
 /**
  * The judging tests: every push law's fixed-seed and constructed tests,
  * except those that fail with no mutant active (a failing law judges
@@ -27,7 +27,7 @@ const ORACLES = ['src/push.oracle.test.ts', 'src/migrate.oracle.test.ts']
  * run to run, so they can meet a known failure by chance, and a kill that
  * only a random campaign finds does not count anyway.
  */
-const ALL = '^drizzle-(?:push|migrate)-(?!.*random seed)'
+const ALL = '^drizzle-(?:push|migrate|query)-(?!.*random seed)'
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 let PROPERTIES = ALL
 const RUN_MS = 10 * 60_000
@@ -60,13 +60,49 @@ interface Run {
 const out = path.join(TARGET, 'runs', new Date().toISOString().replace(/[:.]/g, '-'))
 mkdirSync(out, { recursive: true })
 
+// The macro writes a function's mutants to the table only when it expands,
+// and cargo does not expand it again for a crate it finds fresh (one built
+// before, with or without this script). So the table is checked against the
+// keys in the sources: a source file whose keys are missing is touched and
+// built again; a key still missing after that stops the run.
+const REPO = path.resolve(ROOT, '..')
+const keyed = new Map<string, string>()
+const scan = (dir: string) => {
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    if (['target', 'node_modules', '.git', 'oracles'].includes(e.name)) continue
+    const f = path.join(dir, e.name)
+    if (e.isDirectory()) scan(f)
+    else if (e.name.endsWith('.rs'))
+      for (const m of readFileSync(f, 'utf8').matchAll(/schemata_macro::mutate\("([^"]+)"\)/g)) keyed.set(m[1], f)
+  }
+}
+scan(REPO)
+// The macro writes one file per key, `a::b` as `a__b.json`, empty when the
+// function has no mutable site.
+const tabled = () =>
+  new Set((existsSync(TABLE) ? readdirSync(TABLE) : []).map((f) => f.replace(/\.json$/, '').replaceAll('__', '::')))
+const buildHarness = () => {
+  const build = spawnSync(
+    'cargo',
+    ['build', '-q', '--features', 'schemata', '--manifest-path', 'harness/Cargo.toml', '--target-dir', TARGET],
+    { cwd: ROOT, env: { ...process.env, SCHEMATA_TABLE_DIR: TABLE }, stdio: 'inherit' },
+  )
+  if (build.status !== 0) process.exit(2)
+}
 console.log('schemata: building the harness with the mutants compiled in')
-const build = spawnSync(
-  'cargo',
-  ['build', '-q', '--features', 'schemata', '--manifest-path', 'harness/Cargo.toml', '--target-dir', TARGET],
-  { cwd: ROOT, env: { ...process.env, SCHEMATA_TABLE_DIR: TABLE }, stdio: 'inherit' },
-)
-if (build.status !== 0) process.exit(2)
+buildHarness()
+const missing = () => [...keyed.keys()].filter((k) => !tabled().has(k))
+if (missing().length > 0) {
+  const files = new Set(missing().map((k) => keyed.get(k) as string))
+  console.log(`schemata: ${missing().length} keys not in the table (their crates were not expanded again); rebuilding ${[...files].map((f) => path.relative(REPO, f)).join(', ')}`)
+  const now = new Date()
+  for (const f of files) utimesSync(f, now, now)
+  buildHarness()
+  if (missing().length > 0) {
+    console.log(`schemata: keys still not in the table: ${missing().join(', ')}`)
+    process.exit(2)
+  }
+}
 
 const mutants: Mutant[] = readdirSync(TABLE)
   .flatMap((f) => readFileSync(path.join(TABLE, f), 'utf8').split('\n').filter(Boolean))
@@ -85,7 +121,7 @@ function runOracles(name: string, env: Record<string, string>, bail = true): Pro
         cwd: ROOT,
         detached: true,
         stdio: 'ignore',
-        env: { ...process.env, ...env, DRIZZLE_ORACLE_HARNESS: BINARY, SCHEMATA_RECORD: record },
+        env: { ...process.env, DRIZZLE_ORACLE_HARNESS: BINARY, ...env, SCHEMATA_RECORD: record },
       },
     )
     let note: string | undefined
@@ -132,7 +168,19 @@ function runOracles(name: string, env: Record<string, string>, bail = true): Pro
 console.log(`schemata: ${mutants.length} mutants in ${new Set(mutants.map((m) => m.function)).size} functions; baseline run`)
 const first = await runOracles('baseline-all', {}, false)
 if (first.failedTests.length > 0) {
-  PROPERTIES = `^(?!(?:${first.failedTests.map(escape).join('|')})$)drizzle-(?:push|migrate)-(?!.*random seed)`
+  // A test that fails only in the instrumented build is a fault of the
+  // instrumentation (a site that panics where the original does not), not of
+  // the code: judging without it would hide the sites it reaches.
+  const plainBuild = spawnSync('cargo', ['build', '-q', '--manifest-path', 'harness/Cargo.toml'], { cwd: ROOT, stdio: 'inherit' })
+  if (plainBuild.status !== 0) process.exit(2)
+  const plain = await runOracles('baseline-plain', { DRIZZLE_ORACLE_HARNESS: path.join(ROOT, 'harness/target/debug/drizzle-oracle-harness') }, false)
+  const onlyInstrumented = first.failedTests.filter((t) => !plain.failedTests.includes(t))
+  if (onlyInstrumented.length > 0) {
+    console.log(`schemata: ${onlyInstrumented.length} tests fail only with the mutants compiled in; fix the instrumentation:`)
+    for (const t of onlyInstrumented) console.log(`  ${t}`)
+    process.exit(2)
+  }
+  PROPERTIES = `^(?!(?:${first.failedTests.map(escape).join('|')})$)drizzle-(?:push|migrate|query)-(?!.*random seed)`
   console.log(`schemata: ${first.failedTests.length} tests fail with no mutant active and judge nothing:`)
   for (const t of first.failedTests) console.log(`  ${t}`)
 }
