@@ -5,7 +5,13 @@
 // each history reached, and whether a mutant would have changed the value
 // there), then once per reached mutant, and reports which law killed it.
 //
-//   pnpm exec tsx scripts/schemata-gaps.ts [--jobs 4] [--only <id,id>]
+//   pnpm exec tsx scripts/schemata-gaps.ts [--jobs 4] [--only <id,id>] [--spawned]
+//
+// The mutant runs go to `jobs` vitest instances kept running (vitest/node),
+// each with a control file naming the mutant its harnesses activate (see
+// src/harness.ts): a run costs the tests, not vitest's start and transform.
+// `--spawned` starts vitest anew for each mutant instead, to compare. The
+// baselines and a run that a bail cut short are always spawned.
 //
 // Only the laws that pass with no mutant active judge: a failing law judges
 // nothing.
@@ -13,6 +19,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, readdirSync, existsSync, writeFileSync, utimesSync } from 'node:fs'
 import path from 'node:path'
+import { createVitest, type Vitest } from 'vitest/node'
 
 const ROOT = path.resolve(import.meta.dirname, '..')
 const TARGET = path.join(ROOT, 'harness/target/schemata-build')
@@ -38,6 +45,7 @@ const arg = (name: string) => {
 }
 const jobs = Number(arg('--jobs') ?? 4)
 const only = arg('--only')?.split(',').map(Number)
+const spawned = process.argv.includes('--spawned')
 
 interface Mutant {
   id: number
@@ -212,13 +220,90 @@ for (const m of mutants) {
   else todo.push(m)
 }
 
+// --- vitest kept running ---
+
+interface Resident {
+  vitest: Vitest
+  control: string
+  end?: { reason: string; errors: number }
+}
+const startResident = async (k: number): Promise<Resident> => {
+  const control = path.join(out, `control-${k}.json`)
+  writeFileSync(control, '{}')
+  const r: Resident = { vitest: undefined as unknown as Vitest, control }
+  r.vitest = await createVitest(
+    'test',
+    {
+      root: ROOT,
+      watch: false,
+      bail: 1,
+      testNamePattern: PROPERTIES,
+      reporters: [{ onTestRunEnd: (_m, errors, reason) => void (r.end = { reason, errors: errors.length }) }],
+      env: { DRIZZLE_ORACLE_HARNESS: BINARY, SCHEMATA_CONTROL: control, SCHEMATA_BUDGET: String(budget) },
+    },
+    {},
+  )
+  return r
+}
+const idle: Resident[] = []
+
+/** One mutant run on a vitest kept running, with the same result as `runOracles` with --bail. */
+async function runResident(name: string, active: number): Promise<Run> {
+  const r = idle.pop() ?? (await startResident(idle.length))
+  const record = path.join(out, `${name}.record`)
+  const started = Date.now()
+  writeFileSync(r.control, JSON.stringify({ active: String(active), record }))
+  r.end = undefined
+  let timer: NodeJS.Timeout | undefined
+  const timeout = new Promise<'timeout'>((res) => {
+    timer = setTimeout(() => res('timeout'), RUN_MS)
+  })
+  const specs = await r.vitest.getRelevantTestSpecifications(ORACLES)
+  const result = await Promise.race([r.vitest.runTestSpecifications(specs), timeout])
+  clearTimeout(timer)
+  const seconds = (Date.now() - started) / 1000
+  const rec = existsSync(record)
+    ? readFileSync(record, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Run['record'][number])
+    : []
+  if (result === 'timeout') {
+    // The instance is stuck in the run: leave it, and start another.
+    void r.vitest.close()
+    idle.push(await startResident(idle.length + jobs))
+    return { passed: false, failed: [], failedTests: [], record: rec, seconds, note: 'timeout' }
+  }
+  idle.push(r)
+  const failed = new Set<string>()
+  const failedTests: string[] = []
+  for (const m of result.testModules) {
+    if (m.state() === 'failed' && [...m.children.allTests()].length === 0) failed.add(`(${path.basename(m.moduleId)} did not load)`)
+    for (const t of m.children.allTests('failed')) {
+      const [property, ...rest] = t.fullName.split(' > ')
+      failed.add(property)
+      failedTests.push(`${property} ${rest.join(' > ')}`)
+    }
+  }
+  const end = r.end as { reason: string; errors: number } | undefined
+  const passed = end?.reason === 'passed' && failed.size === 0 && end.errors === 0
+  // As with --bail spawned: a run the bail cut short with no failure
+  // recorded judged nothing; the caller runs it again without the bail.
+  const note = !passed && failed.size === 0 && end?.reason === 'interrupted' ? 'cancelled' : undefined
+  return { passed, failed: [...failed], failedTests, record: rec, seconds, note }
+}
+
+if (!spawned) {
+  const t = Date.now()
+  for (let k = 0; k < jobs; k++) idle.push(await startResident(k))
+  console.log(`schemata: ${jobs} vitest instances started in ${((Date.now() - t) / 1000).toFixed(1)}s`)
+}
+
+const mutantPhase = Date.now()
 let next = 0
 let done = 0
 await Promise.all(
   Array.from({ length: jobs }, async () => {
     for (let m = todo[next++]; m; m = todo[next++]) {
       const env = { SCHEMATA_ACTIVE: String(m.id), SCHEMATA_BUDGET: String(budget) }
-      let r = await runOracles(String(m.id), env)
+      let r = spawned ? await runOracles(String(m.id), env) : await runResident(String(m.id), m.id)
       if (r.note === 'cancelled') r = await runOracles(`${m.id}-whole`, env, false)
       const exceeded = r.record.some((x) => x.exceeded)
       const outcome =
@@ -230,6 +315,7 @@ await Promise.all(
   }),
 )
 
+console.log(`schemata: ${todo.length} mutant runs in ${((Date.now() - mutantPhase) / 1000).toFixed(0)}s (${spawned ? 'spawned' : 'resident'}, jobs ${jobs})`)
 results.sort((a, b) => a.mutant.function.localeCompare(b.mutant.function) || a.mutant.id - b.mutant.id)
 const count = (o: string) => results.filter((r) => r.outcome.startsWith(o)).length
 const summary = [
@@ -246,6 +332,8 @@ const summary = [
 ].join('\n')
 writeFileSync(path.join(out, 'summary.md'), `${summary}\n`)
 writeFileSync(path.join(out, 'results.json'), JSON.stringify(results, null, 2))
+await Promise.all(idle.map((r) => r.vitest.close()))
 console.log(summary.split('\n').slice(0, 3).join('\n'))
 console.log(`schemata: report ${path.join(out, 'summary.md')}`)
 console.log('schemata: done')
+process.exit(0)

@@ -5,7 +5,7 @@
 // the harness first (`pnpm harness`).
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 import path from 'node:path'
 import type { Plan, Row } from './pushModel'
@@ -78,6 +78,23 @@ const BINARY = process.env.DRIZZLE_ORACLE_HARNESS ?? path.resolve(
   '../harness/target/debug/drizzle-oracle-harness',
 )
 
+/**
+ * A schemata build only: the mutant to activate and where to append the
+ * record, read from the JSON file `SCHEMATA_CONTROL` names (`{ active?,
+ * record? }`) each time a harness starts. The gap check keeps vitest running
+ * and switches mutants by rewriting the file between runs; environment
+ * variables of the same names, fixed when vitest starts, cannot do that.
+ */
+function control(): Record<string, string> {
+  const file = process.env.SCHEMATA_CONTROL
+  if (!file) return {}
+  const c = JSON.parse(readFileSync(file, 'utf8')) as { active?: string; record?: string }
+  return {
+    ...(c.active ? { SCHEMATA_ACTIVE: c.active } : {}),
+    ...(c.record ? { SCHEMATA_RECORD: c.record } : {}),
+  }
+}
+
 /** Bounds one request, so a harness that stops answering fails the history. */
 const REQUEST_MS = 60_000
 
@@ -87,7 +104,7 @@ let waiting: Array<(line: string) => void> = []
 function harness(): ChildProcessWithoutNullStreams {
   if (child) return child
   if (!existsSync(BINARY)) throw new Error(`build the harness first: ${BINARY} is missing (pnpm harness)`)
-  const started = spawn(BINARY, [], { env: process.env, stdio: ['pipe', 'pipe', 'pipe'] })
+  const started = spawn(BINARY, [], { env: { ...process.env, ...control() }, stdio: ['pipe', 'pipe', 'pipe'] })
   createInterface({ input: started.stdout }).on('line', (line) => waiting.shift()?.(line))
   // A panic in push prints to stderr and the harness records it as the
   // result; keep stderr out of the test output.
