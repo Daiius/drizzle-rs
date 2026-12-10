@@ -310,11 +310,27 @@ struct Fresh {
     path: std::path::PathBuf,
 }
 
+/// Where the databases go: `DRIZZLE_ORACLE_DB_DIR`, else `/dev/shm` when
+/// there is one, else the temporary directory. Each commit syncs the file, so
+/// on a disk the runs wait on the disk (a gap check took several times
+/// longer with `/tmp` on disk, its CPUs mostly idle); the files are a few KB
+/// and go when the request ends.
+fn db_dir() -> std::path::PathBuf {
+    if let Some(d) = std::env::var_os("DRIZZLE_ORACLE_DB_DIR") {
+        return d.into();
+    }
+    let shm = std::path::Path::new("/dev/shm");
+    if shm.is_dir() {
+        shm.to_path_buf()
+    } else {
+        std::env::temp_dir()
+    }
+}
+
 impl Fresh {
     fn new() -> Self {
         let n = FILES.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("drizzle-oracle-{}-{n}.db", std::process::id()));
+        let path = db_dir().join(format!("drizzle-oracle-{}-{n}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let (db, ()) = Db::new(rusqlite::Connection::open(&path).unwrap());
         let conn = rusqlite::Connection::open(&path).unwrap();
