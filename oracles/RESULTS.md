@@ -23,7 +23,13 @@ The failures are two classes of bug, both in `Plan::data_loss` (below): push
 oracles), `pnpm exec tsx scripts/measure.ts 1000 20261211 <push|migrate>` (the
 shares).
 
-### Bug 1: a renamed table's dropped column
+**All four bugs below are fixed on `oracles/try`** (2026-12-10). The table
+above is the state before the fixes. After them, with views in the grammar,
+seed 20261211 breaks no law: push 0 / 1000, migrate 0 / 1000, and every
+oracle passes its fixed and random seeds (push and migrate 2016 tests, query
+49). Each section keeps what was found and ends with the fix.
+
+### Bug 1: a renamed table's dropped column (fixed)
 
 Rule broken: a push that renames a table (a `rename_table` answer) and drops
 one of that table's columns either refuses the drop, when a row holds a value
@@ -59,7 +65,7 @@ push: {'a': ['x', 'y']} -> {'a': ['y']}, renames [], rows {'a': [{'id': 1, 'x': 
 migrate: {'a': ['x', 'y']} -> {'c': ['y']}, renames [['a', 'c']], rows {'a': [{'id': 1, 'x': 1, 'y': 'b'}]}: ok, rows after {'c': [{'id': 1, 'y': 'b'}]}, data_loss [['c', 'x']]
 ```
 
-### Bug 2: an answer the diff skips still renames in `data_loss`
+### Bug 2: an answer the diff skips still renames in `data_loss` (fixed)
 
 Rule broken: a rename answer that cannot be applied (a table or column that
 is not there, a table to one that already exists) is skipped when
@@ -98,7 +104,7 @@ push: {'a': ['x']} -> {'a': ['x']}, renames [['table a -> q']], rows {'a': [{'id
 migrate: {'a': ['x']} -> {'a': ['x']}, renames [['table a -> q']], rows {'a': [{'id': 1, 'x': 1}]}: ok, rows after {'a': [{'id': 1, 'x': 1}]}, data_loss [['q', None]]
 ```
 
-### Bug 3: a view over a view blocks every rebuild of its table
+### Bug 3: a view over a view blocks every rebuild of its table (fixed)
 
 Found after the grammar took in views (2026-12-10): `v` over `a`, and `w`
 over `v`. Any change that rebuilds `a` (a column made NOT NULL, a unique
@@ -131,6 +137,36 @@ main.a`), as it does with two. drizzle-rs handles one level since 5b09f317
 ("fix(migrations): SQLite renames, views and drops that broke migrations");
 the second level is what it misses. drizzle-kit itself was not run: the
 statements were read from its build and replayed.
+
+Fix: `plan_views` also drops (and creates again) a view that names a view it
+drops, until no more are added, and creates the views in the order they name
+each other. Unit test:
+`views_over_views_over_rebuilt_tables_are_dropped_and_recreated_in_order`.
+
+### Bug 4: a whole row read by position, or a table read as a name (fixed)
+
+Found by the query oracle (`src/query.oracle.test.ts`), whose table `items`
+holds its columns in the database in another order than the struct declares
+them, as after `ALTER TABLE ADD COLUMN` of a column declared in the middle.
+
+- `returning(())` rendered `RETURNING *`, which gives the columns in the
+  database's order, while the row type reads them by position in the
+  declared order: values land under the wrong fields, or fail to convert.
+- `returning(items)` and `select(items)` (the table as the target, which the
+  types treat as every column, like `()`) rendered `RETURNING "items"` and
+  `SELECT "items" FROM "items"`: one value, the string `items` (`cannot
+  parse 'items' as i64`).
+
+`select(())` was right: an empty projection is expanded into the table's
+columns by name.
+
+Fix: `returning` (`sqlite/src/helpers.rs`) writes `()` and a table as the
+target table's columns by name, in the declared order, and `select` and
+`select_distinct` (`core/src/helpers.rs`, every dialect) write a table as
+`"table"."column", ...`. `RETURNING *` remains only for a table whose columns
+are unknown. drizzle-rs's own tests asserted the text `RETURNING *` for
+`returning(())` (SQLite insert, update, shared delete); they now assert the
+column list.
 
 ### PostgreSQL
 
@@ -168,8 +204,22 @@ bug 2: a(x) -> a(x), rename_table(a, q) (no q), a row in a
 
 MySQL was not run.
 
+After the fix of bugs 1 and 2, the same probe prints for the last two cases
+`result: error: ... push would drop data, so nothing was applied: column
+\`public.a.x\` holds 1 row(s)` (the column with a value is kept) and `result:
+ok` (an answer for a table that is not there does nothing). The first two
+are unchanged: PostgreSQL's push still ignores a `rename_table` answer.
+
 Bugs 1 and 2 share a cause: `data_loss` reads the rename answers on its own
 instead of using the renames the diff applied.
+
+Fix (`migrations/src/generate.rs`): `data_loss` applies a table or column
+answer only when the diff does, when it turns a drop and a create into a
+rename (`from` is gone, `to` is new and was not there before), and each
+`DataLoss` carries `table_before`, the table's name before the change, where
+`count_sql` counts. So push counts the dropped column of a renamed table in
+the live database (bug 1), and an answer the diff skips renames nothing
+(bug 2). `table_before` is a new public field of `DataLoss`.
 
 ### Decisions that shaped the laws
 
@@ -224,6 +274,27 @@ Decisions on these (Daiji Yamashita, 2026-12-10), written into the laws'
 limits: how a change is applied is not observed, only the state it leaves;
 `Plan.warnings` are not observed; whether a change that rebuilds nothing
 must check foreign-key violations already in the database is left undecided.
+
+### After views and the four fixes (2026-12-10, evening)
+
+`scripts/schemata-gaps.ts --cpu 0.5`, 25 functions (the query oracle's and
+`core::helpers::table_columns` added): 385 mutants, 236 killed, 51 gaps, 17
+not infected, 81 not reached, in 116 s. No test fails with no mutant active
+(35 did before the fixes, and hid the kills of 5 mutants of
+`collect_tables_to_recreate` and `apply_sqlite_table_rename`; all 5 are
+killed again).
+
+The new code's gaps:
+
+| Mutant | Function | Why it survives |
+|---|---|---|
+| 19434103832597 | `data_loss` (`name != table.1` to `==`) | Equivalent: a dropped table is never renamed, so its `table_before` names the same table either way. |
+| 19434103832579 | `data_loss` (a hint's schema) | SQLite has no schemas; the grammar makes none. |
+| 19434103832585 | `data_loss` (`&&` to `\|\|` in the table hint) | The hint must still turn a drop and a create into a rename; with one answer per history, no other table qualifies. |
+| 47077303255043, 47077303255045 | `sqlite::helpers::returning` (every target as every column) | The query oracle's tuple is every column in the declared order, so writing it as every column changes nothing. A tuple of some columns is outside the grammar. |
+
+`plan_views` carries no `#[mutate]`; its fix is checked by the oracles'
+view histories and the unit test, not by mutants.
 
 ## Against drizzle-rs's own tests
 
