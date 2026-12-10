@@ -466,3 +466,53 @@ fn count_runs_and_nests_as_a_subquery(db: &mut TestDb<SimpleSchema>) {
     ));
     assert_eq!(in_tx.expect("count inside a transaction"), 2);
 }
+
+/// A table, an aliased table, or a derived table's fields as the target
+/// select every column by name, in the declared order.
+#[drizzle::test]
+fn select_through_a_table_an_alias_or_a_derived_table(db: &mut TestDb<SimpleSchema>) {
+    use crate::common::schema::sqlite::Simple;
+    let SimpleSchema { simple } = schema;
+
+    struct It;
+    impl drizzle::core::Tag for It {
+        const NAME: &'static str = "it";
+    }
+    struct D;
+    impl drizzle::core::Tag for D {
+        const NAME: &'static str = "d";
+    }
+
+    db.insert(simple)
+        .values([InsertSimple::new("one").with_id(1)])
+        .execute();
+
+    let stmt = db.select(simple).from(simple);
+    assert_eq!(
+        stmt.to_sql().sql(),
+        r#"SELECT "simple"."id", "simple"."name" FROM "simple""#
+    );
+    let rows: Vec<SelectSimple> = stmt.all();
+    assert_eq!(rows[0].name, "one");
+
+    let it = Simple::alias::<It>();
+    let stmt = db.select(it).from(it);
+    assert_eq!(
+        stmt.to_sql().sql(),
+        r#"SELECT "it"."id", "it"."name" FROM "simple" AS "it""#
+    );
+    let rows: Vec<SelectSimple> = stmt.all();
+    assert_eq!(rows[0].name, "one");
+
+    let d = db.select(()).from(simple).alias(D);
+    let stmt = db.select(d.fields()).from(d.clone());
+    assert!(
+        stmt.to_sql()
+            .sql()
+            .starts_with(r#"SELECT "d"."id", "d"."name" FROM ("#),
+        "{}",
+        stmt.to_sql().sql()
+    );
+    let rows: Vec<SelectSimple> = stmt.all();
+    assert_eq!(rows[0].name, "one");
+}
