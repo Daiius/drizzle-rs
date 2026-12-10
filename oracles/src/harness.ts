@@ -140,6 +140,23 @@ export function send<A extends object>(request: unknown): Promise<A & { setup?: 
   })
 }
 
+// Under vitest with a schemata record asked for, the harness appends the
+// sites each test reached under the test's name, so the gap check runs a
+// mutant only on the tests that reached it.
+if (process.env.VITEST && (process.env.SCHEMATA_RECORD || process.env.SCHEMATA_CONTROL)) {
+  const { afterEach } = await import('vitest')
+  afterEach(async (context) => {
+    // vitest's -t matches the names joined by spaces; vitest 4's fullName
+    // starts with the file's path, which -t does not see.
+    if (child)
+      await send({
+        op: 'schemata-take',
+        test: context.task.fullName.split(' > ').slice(1).join(' '),
+        file: path.relative(path.resolve(import.meta.dirname, '..'), context.task.file.filepath),
+      })
+  })
+}
+
 export function close(): Promise<void> {
   const proc = child
   if (!proc) return Promise.resolve()

@@ -5,7 +5,10 @@
 // each history reached, and whether a mutant would have changed the value
 // there), then once per reached mutant, and reports which law killed it.
 //
-//   pnpm exec tsx scripts/schemata-gaps.ts [--jobs 4] [--only <id,id>] [--spawned]
+//   pnpm exec tsx scripts/schemata-gaps.ts [--cpu 0.5 | --jobs N] [--only <id,id>] [--spawned] [--all-tests]
+//
+// A mutant runs only on the tests whose histories infected its site in the
+// baseline; `--all-tests` runs every judging test, to compare.
 //
 // The mutant runs go to `jobs` vitest instances kept running (vitest/node),
 // each with a control file naming the mutant its harnesses activate (see
@@ -18,6 +21,7 @@
 
 import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, readdirSync, existsSync, writeFileSync, utimesSync } from 'node:fs'
+import { availableParallelism, setPriority } from 'node:os'
 import path from 'node:path'
 import { createVitest, type Vitest } from 'vitest/node'
 
@@ -43,7 +47,14 @@ const arg = (name: string) => {
   const i = process.argv.indexOf(name)
   return i < 0 ? undefined : process.argv[i + 1]
 }
-const jobs = Number(arg('--jobs') ?? 4)
+// CPU: a run of one oracle file takes about one core and a sixth (the
+// harness running SQLite, and vitest's worker), and each vitest instance runs
+// one file at a time (maxWorkers 1). So `jobs` files run at once; by default
+// as many as half the host's cores hold (`--cpu` sets the share), and the
+// whole run is niced so that other work on the host comes first.
+const cpuShare = Number(arg('--cpu') ?? 0.5)
+const jobs = Number(arg('--jobs') ?? Math.max(1, Math.floor((availableParallelism() * cpuShare) / 1.15)))
+setPriority(19)
 const only = arg('--only')?.split(',').map(Number)
 const spawned = process.argv.includes('--spawned')
 
@@ -60,7 +71,7 @@ interface Run {
   failed: string[]
   /** Full names of the failing tests. */
   failedTests: string[]
-  record: { sites: Array<[number, boolean, boolean]>; maxHits: number; exceeded: boolean }[]
+  record: { test?: string | null; file?: string | null; sites: Array<[number, boolean, boolean]>; maxHits: number; exceeded: boolean }[]
   seconds: number
   note?: string
 }
@@ -117,14 +128,20 @@ const mutants: Mutant[] = readdirSync(TABLE)
   .map((l) => JSON.parse(l) as Mutant)
   .sort((a, b) => a.function.localeCompare(b.function) || a.id - b.id)
 
-function runOracles(name: string, env: Record<string, string>, bail = true): Promise<Run> {
+/** The tests a mutant runs on: a name pattern and the files that hold them. */
+interface Tests {
+  pattern: string
+  files: string[]
+}
+
+function runOracles(name: string, env: Record<string, string>, bail = true, tests: Tests = { pattern: PROPERTIES, files: ORACLES }): Promise<Run> {
   const report = path.join(out, `${name}.json`)
   const record = path.join(out, `${name}.record`)
   const started = Date.now()
   return new Promise((resolve) => {
     const child = spawn(
       'pnpm',
-      ['exec', 'vitest', 'run', ...ORACLES, '-t', PROPERTIES, ...(bail ? ['--bail=1'] : []), '--reporter=json', `--outputFile=${report}`],
+      ['exec', 'vitest', 'run', ...tests.files, '-t', tests.pattern, ...(bail ? ['--bail=1'] : []), `--maxWorkers=${Math.min(jobs, tests.files.length)}`, '--reporter=json', `--outputFile=${report}`],
       {
         cwd: ROOT,
         detached: true,
@@ -192,11 +209,15 @@ if (first.failedTests.length > 0) {
   console.log(`schemata: ${first.failedTests.length} tests fail with no mutant active and judge nothing:`)
   for (const t of first.failedTests) console.log(`  ${t}`)
 }
-const base = await runOracles('baseline', {})
-if (!base.passed) {
-  console.log(`schemata: the oracles fail with no mutant active (${base.failed.join(', ') || base.note}); nothing judged`)
+// The baseline is the first run, without its failing tests: the record is
+// per test, so their sites are dropped by name instead of running the rest
+// once more.
+if (first.note) {
+  console.log(`schemata: the baseline run was ${first.note}; nothing judged`)
   process.exit(1)
 }
+const failing = new Set(first.failedTests)
+const base: Run = { ...first, record: first.record.filter((r) => !r.test || !failing.has(r.test)) }
 const reached = new Set<number>()
 const infected = new Set<number>()
 let maxHits = 0
@@ -208,9 +229,47 @@ for (const r of base.record) {
   }
 }
 const budget = Math.max(100_000, maxHits * 50)
-console.log(`schemata: baseline ${base.seconds.toFixed(1)}s, ${reached.size} sites reached, most sites per request ${maxHits}, budget ${budget}`)
+// Per mutant, the tests whose histories infected its site: with the mutant
+// active, a test that never changed the value there runs exactly as with
+// none, so it cannot kill it. The record says which test, per test (see
+// src/harness.ts); a line with no test (what a harness held when it exited)
+// makes every test judge the sites it names.
+const testsOf = new Map<number, Map<string, string>>()
+let wholeRun = false
+for (const r of base.record) {
+  for (const [id, , inf] of r.sites) {
+    if (!inf) continue
+    if (!r.test || !r.file) {
+      wholeRun ||= r.sites.length > 0
+      continue
+    }
+    const m = testsOf.get(id) ?? new Map<string, string>()
+    m.set(r.test, r.file)
+    testsOf.set(id, m)
+  }
+}
+const narrow = !process.argv.includes('--all-tests')
+// A pattern that matches no test would make every mutant a gap: each name
+// recorded must be one the baseline ran.
+const ran = new Set(
+  (JSON.parse(readFileSync(path.join(out, 'baseline-all.json'), 'utf8')) as { testResults: { assertionResults: { fullName: string; status: string }[] }[] }).testResults.flatMap((f) =>
+    f.assertionResults.filter((a) => a.status === 'passed').map((a) => a.fullName),
+  ),
+)
+const unknown = [...new Set([...testsOf.values()].flatMap((m) => [...m.keys()]))].filter((t) => !ran.has(t))
+if (narrow && unknown.length > 0) {
+  console.log(`schemata: ${unknown.length} recorded test names are not tests the baseline ran, e.g. ${unknown[0]}`)
+  process.exit(2)
+}
+const testsFor = (id: number): Tests => {
+  const m = testsOf.get(id)
+  if (!narrow || !m || wholeRun) return { pattern: PROPERTIES, files: ORACLES }
+  return { pattern: `^(?:${[...m.keys()].map(escape).join('|')})$`, files: [...new Set(m.values())].sort() }
+}
 
-type Outcome = { mutant: Mutant; outcome: string; laws: string[]; seconds: number }
+console.log(`schemata: baseline ${first.seconds.toFixed(1)}s, ${reached.size} sites reached, most sites per request ${maxHits}, budget ${budget}`)
+
+type Outcome = { mutant: Mutant; outcome: string; laws: string[]; seconds: number; tests?: string[]; ran?: string[] }
 const results: Outcome[] = []
 const todo: Mutant[] = []
 for (const m of mutants) {
@@ -237,6 +296,7 @@ const startResident = async (k: number): Promise<Resident> => {
       root: ROOT,
       watch: false,
       bail: 1,
+      maxWorkers: 1,
       testNamePattern: PROPERTIES,
       reporters: [{ onTestRunEnd: (_m, errors, reason) => void (r.end = { reason, errors: errors.length }) }],
       env: { DRIZZLE_ORACLE_HARNESS: BINARY, SCHEMATA_CONTROL: control, SCHEMATA_BUDGET: String(budget) },
@@ -248,7 +308,7 @@ const startResident = async (k: number): Promise<Resident> => {
 const idle: Resident[] = []
 
 /** One mutant run on a vitest kept running, with the same result as `runOracles` with --bail. */
-async function runResident(name: string, active: number): Promise<Run> {
+async function runResident(name: string, active: number, tests: Tests): Promise<Run> {
   const r = idle.pop() ?? (await startResident(idle.length))
   const record = path.join(out, `${name}.record`)
   const started = Date.now()
@@ -258,7 +318,8 @@ async function runResident(name: string, active: number): Promise<Run> {
   const timeout = new Promise<'timeout'>((res) => {
     timer = setTimeout(() => res('timeout'), RUN_MS)
   })
-  const specs = await r.vitest.getRelevantTestSpecifications(ORACLES)
+  r.vitest.setGlobalTestNamePattern(tests.pattern)
+  const specs = await r.vitest.getRelevantTestSpecifications(tests.files)
   const result = await Promise.race([r.vitest.runTestSpecifications(specs), timeout])
   clearTimeout(timer)
   const seconds = (Date.now() - started) / 1000
@@ -274,7 +335,10 @@ async function runResident(name: string, active: number): Promise<Run> {
   idle.push(r)
   const failed = new Set<string>()
   const failedTests: string[] = []
-  for (const m of result.testModules) {
+  // The result holds every module the instance has run, earlier runs' too:
+  // read only the files of this run.
+  const thisRun = new Set(specs.map((sp) => sp.moduleId))
+  for (const m of result.testModules.filter((x) => thisRun.has(x.moduleId))) {
     if (m.state() === 'failed' && [...m.children.allTests()].length === 0) failed.add(`(${path.basename(m.moduleId)} did not load)`)
     for (const t of m.children.allTests('failed')) {
       const [property, ...rest] = t.fullName.split(' > ')
@@ -303,12 +367,13 @@ await Promise.all(
   Array.from({ length: jobs }, async () => {
     for (let m = todo[next++]; m; m = todo[next++]) {
       const env = { SCHEMATA_ACTIVE: String(m.id), SCHEMATA_BUDGET: String(budget) }
-      let r = spawned ? await runOracles(String(m.id), env) : await runResident(String(m.id), m.id)
-      if (r.note === 'cancelled') r = await runOracles(`${m.id}-whole`, env, false)
+      const tests = testsFor(m.id)
+      let r = spawned ? await runOracles(String(m.id), env, true, tests) : await runResident(String(m.id), m.id, tests)
+      if (r.note === 'cancelled') r = await runOracles(`${m.id}-whole`, env, false, tests)
       const exceeded = r.record.some((x) => x.exceeded)
       const outcome =
         r.note === 'timeout' ? 'killed (timeout)' : r.note === 'cancelled' ? 'unjudged (cancelled twice)' : r.passed ? 'gap' : exceeded ? 'killed (budget)' : 'killed'
-      results.push({ mutant: m, outcome, laws: r.failed, seconds: r.seconds })
+      results.push({ mutant: m, outcome, laws: r.failed, seconds: r.seconds, tests: r.failedTests, ran: tests.files })
       done++
       console.log(`  [${done}/${todo.length}] ${m.id} ${m.function} ${m.operator}: ${outcome}${r.failed.length ? ` by ${r.failed.join(', ')}` : ''} (${r.seconds.toFixed(0)}s)`)
     }

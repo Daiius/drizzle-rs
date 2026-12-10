@@ -773,18 +773,21 @@ fn schemata_start() {
     }
 }
 
+/// Appends the sites reached since the last take to `SCHEMATA_RECORD`, one
+/// line, under `test` when given (the bridge takes after each test, so the
+/// gap check can run only the tests that reached a mutant).
 #[cfg(feature = "schemata")]
-fn schemata_finish() {
+fn schemata_finish_as(test: Option<&str>, file: Option<&str>) {
     let Ok(path) = std::env::var("SCHEMATA_RECORD") else {
         return;
     };
-    let sites: Vec<Value> = schemata::record()
+    let sites: Vec<Value> = schemata::take_record()
         .into_iter()
         .map(|(id, r, i)| json!([id, r, i]))
         .collect();
     let line = format!(
         "{}\n",
-        json!({ "sites": sites, "maxHits": schemata::max_hits(), "exceeded": schemata::exceeded() })
+        json!({ "test": test, "file": file, "sites": sites, "maxHits": schemata::max_hits(), "exceeded": schemata::exceeded() })
     );
     std::fs::OpenOptions::new()
         .create(true)
@@ -792,6 +795,11 @@ fn schemata_finish() {
         .open(path)
         .and_then(|mut f| f.write_all(line.as_bytes()))
         .expect("append the schemata record");
+}
+
+#[cfg(feature = "schemata")]
+fn schemata_finish() {
+    schemata_finish_as(None, None);
 }
 
 fn main() {
@@ -804,6 +812,16 @@ fn main() {
     for line in stdin.lock().lines() {
         let line = line.unwrap();
         let value: Value = serde_json::from_str(&line).expect("a request");
+        if value.get("op").and_then(Value::as_str) == Some("schemata-take") {
+            #[cfg(feature = "schemata")]
+            schemata_finish_as(
+                value.get("test").and_then(Value::as_str),
+                value.get("file").and_then(Value::as_str),
+            );
+            writeln!(stdout, "{{}}").unwrap();
+            stdout.flush().unwrap();
+            continue;
+        }
         #[cfg(feature = "schemata")]
         schemata::begin_call();
         #[allow(unused_mut)]

@@ -144,6 +144,15 @@ pub fn record() -> Vec<(u64, bool, bool)> {
     record.iter().map(|(id, (r, i))| (*id, *r, *i)).collect()
 }
 
+/// Per site: (id, reached, infected), since the last take; then clears it.
+pub fn take_record() -> Vec<(u64, bool, bool)> {
+    let mut record = RECORD.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *record)
+        .into_iter()
+        .map(|(id, (r, i))| (id, r, i))
+        .collect()
+}
+
 /// The most sites one call passed.
 pub fn max_hits() -> u64 {
     MAX_HITS.load(Ordering::Relaxed)
