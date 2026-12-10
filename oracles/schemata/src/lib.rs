@@ -32,7 +32,24 @@ pub struct Mutant {
     pub replacement: &'static str,
 }
 
-static ACTIVE: AtomicU64 = AtomicU64::new(0);
+/// `UNSET` until the first site or `set_active`: then `SCHEMATA_ACTIVE` from
+/// the environment, or 0. Read lazily so that a binary that never calls
+/// `set_active` (a crate's own tests) still runs the mutant it is given.
+static ACTIVE: AtomicU64 = AtomicU64::new(UNSET);
+const UNSET: u64 = u64::MAX;
+
+fn active() -> u64 {
+    let a = ACTIVE.load(Ordering::Relaxed);
+    if a != UNSET {
+        return a;
+    }
+    let from_env = std::env::var("SCHEMATA_ACTIVE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let _ = ACTIVE.compare_exchange(UNSET, from_env, Ordering::Relaxed, Ordering::Relaxed);
+    ACTIVE.load(Ordering::Relaxed)
+}
 /// Per site: (reached, infected). A lazy site counts as infected.
 static RECORD: Mutex<BTreeMap<u64, (bool, bool)>> = Mutex::new(BTreeMap::new());
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -70,7 +87,7 @@ fn pass(id: u64, infected: bool) -> bool {
         EXCEEDED.store(true, Ordering::Relaxed);
         panic!("schemata: work budget exceeded ({hits} > {budget})");
     }
-    if ACTIVE.load(Ordering::Relaxed) == id {
+    if active() == id {
         return true;
     }
     let mut record = RECORD.lock().unwrap_or_else(|e| e.into_inner());
@@ -99,7 +116,7 @@ pub fn site<T: PartialEq>(id: u64, original: T, mutated: T) -> T {
 /// code the original runs safely.
 #[inline]
 pub fn site_checked<T: PartialEq>(id: u64, original: T, mutated: impl FnOnce() -> T) -> T {
-    if ACTIVE.load(Ordering::Relaxed) == id {
+    if active() == id {
         if pass(id, true) {
             return mutated();
         }
