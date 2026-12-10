@@ -218,10 +218,25 @@ The 68 that only the upstream tests kill, by why the oracles miss them:
 | Execution edges: unbalanced `foreign_keys` pragmas, an unsupported executor | 2 | `Migration::sqlite_execution` |
 | Not observed by decision: the statements, `Plan.warnings` | 3 | `apply_sqlite_column_rename` (2, the SQL `push_explain` shows), `compute_migration_with_inference` (1) |
 
-The first row is the one to look at first: the grammar makes these columns
-(`default: 'now'`, `add a unique column to rows`), so either the mutant leaves
-the same end state, or a law does not look where it differs. The other rows
-are features outside the grammar.
+The first row, looked into (2026-12-10):
+
+- 5 were a hole in the constructed histories. Adding only a column with a
+  non-constant default to a table with rows must rebuild the table (SQLite's
+  `ADD COLUMN` refuses it); with these mutants push and migrate fail with
+  "Cannot add a column with non-constant default". The constructed history
+  that adds such a column also changed another column's default, which
+  rebuilds the table anyway and hid it. A history that adds only the column
+  (`a column with a non-constant default, added alone`) now kills all 5, by
+  convergence; the tests that fail with no mutant active stay 31.
+- 4 rebuild a table where `ADD COLUMN` suffices (a unique, primary-key or
+  generated condition reversed, or a column without a default): the end state
+  is the same, so they are how a change is applied. A unique or primary-key
+  column is no case of its own for a user of the macros: `#[SQLiteTable]`
+  (and the harness) puts the key in its own entity, not on the column, and
+  that entity rebuilds the table.
+- 5 are the conditions of the warning for a NOT NULL column without a
+  default (`compute_migration_with_inference`): `Plan.warnings`, not
+  observed.
 
 One mutant (75694821801987, `while !pending.is_empty()` to `while
 pending.is_empty()` in `append_drop_table_stmts`) loops pushing a warning when

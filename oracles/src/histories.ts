@@ -329,6 +329,21 @@ export const constructed: Array<{ name: string; enters: string[]; build: (h: His
       }),
   },
   {
+    // Alone: with another change to the table (above) the table is rebuilt
+    // anyway, which hid that a column with a non-constant default is added
+    // by a rebuild (SQLite's ADD COLUMN refuses it on rows).
+    name: 'a column with a non-constant default, added alone',
+    enters: ['add a column with a non-constant default to rows'],
+    build: () =>
+      history({
+        tables: {
+          a: table(true, true, { x: { prev: spec('integer'), cur: 'same' }, y: { prev: null, cur: spec('text', { default: 'now' }) } }),
+          b: none,
+        },
+        rows: { a: [row(1, { x: 2 }), row(2)], b: [] },
+      }),
+  },
+  {
     name: 'rename an indexed column under rows',
     enters: ['rename a column under rows'],
     build: () =>
