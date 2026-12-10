@@ -353,6 +353,10 @@ impl Migration {
     ///
     /// Returns [`SqliteMigrationExecutionError`] when foreign-key suspension
     /// pragmas are nested, unbalanced, or use an unsupported assignment form.
+    #[cfg_attr(
+        feature = "schemata",
+        schemata_macro::mutate("migrations::Migration::sqlite_execution")
+    )]
     pub fn sqlite_execution(
         &self,
     ) -> Result<SqliteMigrationExecution<'_>, SqliteMigrationExecutionError> {

@@ -99,6 +99,10 @@ pub fn diff_snapshots(prev: &SQLiteSnapshot, cur: &SQLiteSnapshot) -> SchemaDiff
 
 /// Compare two DDL collections directly
 #[must_use]
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("migrations::sqlite::diff_collections")
+)]
 pub fn diff_collections(prev: &SQLiteDDL, cur: &SQLiteDDL) -> SchemaDiff {
     SchemaDiff {
         diffs: diff_ddl(prev, cur),
@@ -171,6 +175,10 @@ fn entity_table_name(entity: &SqliteEntity) -> Option<String> {
     }
 }
 
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("migrations::sqlite::collect_tables_to_recreate")
+)]
 fn collect_tables_to_recreate(
     schema_diff: &SchemaDiff,
     created: &HashSet<String>,
@@ -294,6 +302,10 @@ pub fn compute_migration(prev: &SQLiteDDL, cur: &SQLiteDDL) -> MigrationDiff {
 /// stay a drop plus a create even when they are otherwise identical; only
 /// renames already applied to `prev` (rename hints) survive.
 #[must_use]
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("migrations::sqlite::compute_migration_with_inference")
+)]
 pub fn compute_migration_with_inference(
     prev: &SQLiteDDL,
     cur: &SQLiteDDL,
@@ -415,6 +427,10 @@ pub fn compute_migration_with_inference(
     }
 }
 
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("migrations::sqlite::append_table_create_recreate_stmts")
+)]
 fn append_table_create_recreate_stmts(
     statements: &mut Vec<JsonStatement>,
     schema_diff: &SchemaDiff,
@@ -444,6 +460,10 @@ fn append_table_create_recreate_stmts(
     }
 }
 
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("migrations::sqlite::append_add_column_stmts")
+)]
 fn append_add_column_stmts(
     statements: &mut Vec<JsonStatement>,
     schema_diff: &SchemaDiff,
@@ -537,6 +557,10 @@ fn append_index_stmts(
     }
 }
 
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("migrations::sqlite::append_drop_column_stmts")
+)]
 fn append_drop_column_stmts(
     statements: &mut Vec<JsonStatement>,
     schema_diff: &SchemaDiff,
@@ -645,6 +669,10 @@ fn plan_views(
 
 /// Drops tables children first: dropping a parent while a child still
 /// references its rows fails with `PRAGMA foreign_keys` on.
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("migrations::sqlite::append_drop_table_stmts")
+)]
 fn append_drop_table_stmts(
     statements: &mut Vec<JsonStatement>,
     schema_diff: &SchemaDiff,

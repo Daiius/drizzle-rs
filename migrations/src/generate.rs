@@ -150,6 +150,10 @@ impl DataLoss {
     /// A query returning one integer: the rows of a dropped table, or the
     /// rows where a dropped column is not NULL.
     #[must_use]
+    #[cfg_attr(
+        feature = "schemata",
+        schemata_macro::mutate("migrations::DataLoss::count_sql")
+    )]
     pub fn count_sql(&self, dialect: drizzle_types::Dialect) -> String {
         let quote = |ident: &str| match dialect {
             drizzle_types::Dialect::MySQL => format!("`{}`", ident.replace('`', "``")),
@@ -192,6 +196,10 @@ impl std::fmt::Display for DataLoss {
 
 /// The tables and columns of `prev` that `current` no longer has, once the
 /// rename hints are applied.
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("migrations::generate::data_loss")
+)]
 fn data_loss(prev: &Snapshot, current: &Snapshot, renames: &RenameHints) -> Vec<DataLoss> {
     type Table = (Option<String>, String);
     fn shape(snapshot: &Snapshot) -> (Vec<Table>, Vec<(Table, String)>) {

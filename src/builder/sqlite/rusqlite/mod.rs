@@ -1042,6 +1042,10 @@ impl<Schema> common::Drizzle<Connection, Schema> {
     /// # Errors
     ///
     /// Same as [`push`](Self::push).
+    #[cfg_attr(
+        feature = "schemata",
+        schemata_macro::mutate("drizzle::rusqlite::Drizzle::push_with")
+    )]
     pub fn push_with<S: drizzle_migrations::Schema>(
         &self,
         schema: &S,

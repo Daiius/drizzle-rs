@@ -1,0 +1,14 @@
+[package]
+name = "schemata-macro"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "#[mutate]: rewrites the mutable sites of a function into schemata::site / schemata::choose"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "visit-mut"] }

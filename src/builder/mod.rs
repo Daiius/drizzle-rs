@@ -36,6 +36,10 @@ pub(crate) type CountMarker<'q, V> = drizzle_core::SelectCols<(
     feature = "mysql-sync",
     feature = "mysql-async"
 ))]
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("drizzle::refuse_data_loss")
+)]
 pub(crate) fn refuse_data_loss(
     lost: &[(drizzle_migrations::DataLoss, i64)],
 ) -> drizzle_core::error::Result<()> {

@@ -1,0 +1,6 @@
+[package]
+name = "schemata"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Mutant schemata runtime: every mutant is compiled in, and one is chosen at run time"

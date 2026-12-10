@@ -9,6 +9,8 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+schemata = { path = "../oracles/schemata", optional = true }
+schemata-macro = { path = "../oracles/schemata-macro", optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["std"] }
 uuid = { workspace = true, features = ["v4", "serde"] }
@@ -31,4 +33,6 @@ tempfile = { workspace = true }
 
 [features]
 default = ["std"]
+# Mutant schemata for the oracles in oracles/ (see the root Cargo.toml).
+schemata = ["dep:schemata", "dep:schemata-macro"]
 std = []

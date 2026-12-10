@@ -176,6 +176,9 @@ name = "postgres"
 harness = false
 
 [features]
+# Mutant schemata for the oracles in oracles/: compiles every mutant of the
+# SQLite push path in, chosen at run time. Never in a release build.
+schemata = ["dep:schemata", "dep:schemata-macro", "drizzle-migrations?/schemata"]
 default = ["std"]
 
 # Standard library support (enabled by default)
@@ -418,6 +421,8 @@ aws-data-api = [
 ]
 
 [dependencies]
+schemata = { path = "oracles/schemata", optional = true }
+schemata-macro = { path = "oracles/schemata-macro", optional = true }
 drizzle-core = { workspace = true }
 drizzle-macros = { workspace = true }
 drizzle-migrations = { workspace = true, optional = true }

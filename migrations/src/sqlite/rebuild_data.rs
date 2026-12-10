@@ -179,6 +179,10 @@ enum SqliteAffinity {
     Numeric,
 }
 
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("migrations::sqlite::apply_rebuild_data_plan")
+)]
 pub(crate) fn apply_rebuild_data_plan(
     predecessor_snapshot_id: &str,
     previous: &SQLiteDDL,
@@ -515,6 +519,10 @@ fn source_column<'a>(
     Ok(column)
 }
 
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("migrations::sqlite::require_affinities")
+)]
 fn require_affinities(
     table: &str,
     target: &str,
@@ -531,6 +539,10 @@ fn require_affinities(
     Ok(())
 }
 
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("migrations::sqlite::changed_affinities")
+)]
 fn changed_affinities(previous: &SQLiteDDL, current: &SQLiteDDL) -> BTreeSet<(String, String)> {
     let mut changed = BTreeSet::new();
     for current_column in current.columns.list() {
@@ -553,6 +565,10 @@ fn changed_affinities(previous: &SQLiteDDL, current: &SQLiteDDL) -> BTreeSet<(St
     changed
 }
 
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("migrations::sqlite::affinity")
+)]
 fn affinity(sql_type: &str) -> SqliteAffinity {
     let sql_type = sql_type.to_ascii_uppercase();
     if sql_type.contains("INT") {
