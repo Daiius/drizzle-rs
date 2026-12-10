@@ -1,0 +1,24 @@
+# The oracle harness for `push`: builds a database from one schema, inserts
+# rows, pushes another schema, and prints what the database holds, so that the
+# TypeScript oracles in `oracles/` can judge it. Not a workspace member, so the
+# workspace's `cargo test` does not build it.
+[package]
+name = "drizzle-oracle-harness"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+drizzle = { path = "../..", features = ["rusqlite"] }
+drizzle-migrations = { path = "../../migrations" }
+drizzle-types = { path = "../../types" }
+rusqlite = { version = ">=0.36, <0.41", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemata = { path = "../schemata", optional = true }
+
+[features]
+# Every mutant of the owned push code compiled in (see ../schemata).
+schemata = ["dep:schemata", "drizzle/schemata"]
+
+[workspace]

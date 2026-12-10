@@ -149,9 +149,16 @@ gap を「等価な改変」と呼んで片付けることはしません。
 - **`rustfmt` が入っていないツールチェインがある。** stable の rustfmt を `--edition 2024` で直接呼びます。
 - **tsx をリポジトリの外から呼ぶと依存を解決できない。** スクリプトは `oracles/` の中で実行します。
 
-## 4. drizzle-rs への当てはめ（案）
+- **マクロが生成した式は括弧で包む。** 生成した `{ .. }` や `if` が文の先頭に来ると、`{ .. } || x` がブロックとクロージャに分かれて読まれる（drizzle-rs で踏んで直した。写すなら直した版を使う）。
+- **改変を複数の crate に当てるときは、キーに crate 名を入れる。** 改変の番号は「キーのハッシュ」と関数の中の連番から作る。
+- **改変なしで落ちるテストは、判定から外す。** 落ちている law は何も判定しない。まとめ役は、最初の基準の実行で落ちたテストを集めて、名前で外す。random seed のテストも判定に使わない（実行ごとに履歴が変わり、既知の不具合を偶然引くことがある）。
+- **random seed は捨てない。** fixed seed では届かない食い違いを、random seed が拾うことがある（drizzle-rs の TEXT の型名）。拾ったら、構成した履歴にして残す。
+- **let-chain の中の条件は改変されない。** `if x && let Ok(..) = ..` の `x` は書き換わらないので、対になる処理の片側だけが改変される（drizzle-rs の外部キーの停止と復元）。
+- **probe のビルド先を tmpfs に置かない。** `target/` は数 GB になり、`/tmp` を埋めてリンカが Bus error で落ちた。
 
-ここから先は未着手です。probe と law の承認を経てから作ります。
+## 4. drizzle-rs への当てはめ
+
+実際に作ったものは [README.md](README.md) と `src/push.oracle.test.ts` にあります。以下は着手前の案です。
 
 - 対象: `drizzle-migrations` の差分生成
   - `sqlite::compute_migration(prev: &SQLiteDDL, cur: &SQLiteDDL) -> MigrationDiff`

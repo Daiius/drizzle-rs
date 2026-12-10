@@ -1,0 +1,37 @@
+# Oracles for `push`
+
+Oracles ([`@tanstack/oracles`](https://www.npmjs.com/package/@tanstack/oracles))
+for what `Drizzle::push` leaves in a SQLite database that already holds a
+schema and rows. The laws are in
+[`src/push.oracle.test.ts`](src/push.oracle.test.ts); the model and the history
+grammar in [`src/pushModel.ts`](src/pushModel.ts).
+
+The laws and the model are TypeScript; the code they judge is drizzle itself.
+[`harness/`](harness/src/main.rs) is a Rust program that runs one history per
+request (one JSON line in, one out): it pushes `prev` to a new database,
+inserts rows, pushes `cur` twice, and reads the schema and rows back with
+SQLite's own catalog.
+
+## Running
+
+```sh
+pnpm install
+pnpm harness   # cargo build of harness/
+pnpm test
+```
+
+- `pnpm exec tsx scripts/measure.ts <count> [seed]`: the share of generated
+  histories that break a law, by the kind of break.
+- `pnpm exec tsx scripts/schemata-gaps.ts [--jobs 4]`: the gap check for the
+  Rust code. It builds the harness with the `schemata` feature of `drizzle`
+  (and of `drizzle-migrations`), which compiles every mutant of the SQLite push
+  path into one build ([`schemata/`](schemata/src/lib.rs),
+  [`schemata-macro/`](schemata-macro/src/lib.rs)), and runs the oracles once
+  per mutant. Tests that fail with no mutant active are found first and left
+  out; random-seed tests do not judge. The report goes to
+  `harness/target/schemata-build/runs/`.
+
+The `schemata` feature only adds `#[cfg_attr(feature = "schemata", ..)]` to the
+owned functions; without it, nothing in the crates changes.
+
+How to bring the same setup to another Rust repository: [ADOPTING.md](ADOPTING.md).

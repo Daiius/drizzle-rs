@@ -1,0 +1,25 @@
+{
+  "name": "drizzle-oracles",
+  "private": true,
+  "type": "module",
+  "description": "Oracles (@tanstack/oracles) for drizzle-rs's push, run against the Rust harness in ./harness",
+  "scripts": {
+    "harness": "cargo build --manifest-path harness/Cargo.toml",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.0",
+    "@tanstack/eslint-plugin-oracles": "^0.0.1",
+    "@tanstack/oracles": "0.0.1",
+    "@types/node": "^24.12.2",
+    "eslint": "^9.39.0",
+    "fast-check": "^4.11.0",
+    "globals": "^16.5.0",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.48.0",
+    "vitest": "^4.1.12"
+  }
+}
