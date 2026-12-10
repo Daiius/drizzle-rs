@@ -1,116 +1,129 @@
 /**
- * This oracle owns what `db.push(&schema)` leaves in a SQLite database that
- * already holds a schema and rows: the schema, the rows, and whether the push
- * failed. The owned code is Rust (the push path and the SQLite differ of
- * drizzle-migrations), run through `harness/`; `owns` names the bridge only
- * because it must name a TypeScript file.
+ * This oracle owns what `db.push_with(&schema, &renames)` leaves in a SQLite
+ * database that already holds a schema and rows: the schema, the rows,
+ * whether the push failed, and whether the connection still enforces foreign
+ * keys as before. The owned code is Rust (the push path and the SQLite
+ * differ of drizzle-migrations), run through `harness/`; `owns` names the
+ * bridge only because it must name a TypeScript file.
  *
  * ```ts
  * db.push(&cur) // → the schema a new database gets from push(&cur), up to the spelling of a TEXT type; push(&cur) again changes nothing
- * db.push(&cur) // → the rows keep their values in every column that stays; a new column holds its default or NULL
- * db.push(&cur) // → fails and changes nothing, when it drops a table or a column of a table that holds a row
- * db.push(&cur) // → fails and changes nothing, when a column changes storage affinity (INTEGER to TEXT)
+ * db.push(&cur) // → the rows keep their values in every column that stays or is renamed; a generated column holds its value; a new column holds its default or NULL
+ * db.push(&cur) // → fails and changes nothing, when it drops a table that holds a row, or a column in which a row holds a value
+ * db.push(&cur) // → fails and changes nothing, when a column changes storage affinity, or a NOT NULL, UNIQUE or new FOREIGN KEY constraint has a row against it
+ * db.push(&cur) // → leaves the connection enforcing foreign keys exactly when it did before
  * ```
  *
- * A column whose values are all NULL holds no data, so why does dropping it
- * fail? Because the table holds rows, and a push that drops a column of a
- * table holding rows fails, whatever the column's values: the check is
- * whether the table has a row, which needs no scan of the column.
+ * A column whose values are all NULL holds no data: dropping it goes ahead,
+ * as it does in drizzle-kit's push, which asks only when `select 1 ... where
+ * <column> is not null limit 1` finds a row. A column that becomes generated
+ * holds its expression's value from then on, and one that stops being
+ * generated starts empty, as a new column: drizzle-kit's rebuild copies
+ * neither.
  *
  * Three parts make the result. The target is the schema of a new database
  * pushed `cur` once: SQLite changes most columns only by rebuilding the table,
  * so the target says what the rebuild must reproduce, not how. The copy is
  * what a rebuild carries over: every row, with the values of the columns that
  * stay. The refusal is a push that would lose data, or reinterpret it, and so
- * applies nothing.
+ * applies nothing; a constraint that a row breaks fails the push the same way.
  *
- * For every schema `prev`, rows, and schema `cur` (pushModel.ts), a push of
- * `cur` that no refusal and no NOT NULL constraint stops succeeds, leaves the
- * schema of a new database pushed `cur`, and a second push changes nothing
- * (law "push converges": push's docs, "Changes the live database to match
- * `schema`" and "already in sync: no-op"). Declared types of TEXT affinity
- * count as one type: a column changed from `varchar(8)` to `text` keeps its
- * old declaration, since SQLite does not enforce the width and the table is
- * not rebuilt for it (migrations/src/sqlite/collection.rs, the comment on
+ * For every schema `prev`, rows, rename answers, setting of the connection's
+ * foreign-key enforcement, and schema `cur` (pushModel.ts), a push of `cur`
+ * that no refusal and no constraint stops succeeds, leaves the schema of a
+ * new database pushed `cur`, and a second push changes nothing (law "push
+ * converges": push's docs, "Changes the live database to match `schema`" and
+ * "already in sync: no-op"). Declared types of TEXT affinity count as one
+ * type: a column changed from `varchar(8)` to `text` keeps its old
+ * declaration, since SQLite does not enforce the width and the table is not
+ * rebuilt for it (migrations/src/sqlite/collection.rs, the comment on
  * `canonical_sqlite_type`; decision by Daiji Yamashita (GitHub Daiius),
  * 2026-12-10, to read the law that way). After such a push, each row keeps
- * its id and the values of the columns that stay, and a new column holds its
- * default, or NULL (law "push keeps the data": the docs of
- * migrations/src/sqlite/rebuild_data.rs, a rebuild "copies rows"). A push that
- * drops a table holding a row, drops a column of a table holding a row, or
- * changes a column's storage affinity fails, and so does one whose new NOT NULL
- * column has no value for a row; after a failed push, the schema and the rows
- * are as before (law "a failed push changes nothing": push's docs, "A push
- * that would drop a table or column holding rows fails and applies nothing";
- * rebuild_data.rs, "A diff that changes a column's affinity therefore fails";
- * "the transaction is rolled back"). The column rule is a decision by Daiji
- * Yamashita (GitHub Daiius), 2026-12-10: a table that holds a row refuses
- * the drop of any of its columns, even one whose values are all NULL.
+ * its id and the values of the columns that stay, under their new names when
+ * renamed; a generated column holds its expression's value; and a new
+ * column, or one that stops being generated, holds its default (the time of
+ * the push for `CURRENT_TIMESTAMP`), or NULL (law "push keeps the data": the
+ * docs of migrations/src/sqlite/rebuild_data.rs, a rebuild "copies rows";
+ * `RenameHints`, "Rename hints that turn a drop + create into a rename" and
+ * "a drop plus a create, which loses data"; drizzle-kit's rebuild, which
+ * copies only the columns that are generated on neither side, followed by
+ * decision of Daiji Yamashita (GitHub Daiius), 2026-12-10, that drizzle-rs
+ * matches drizzle-kit here). A push that drops a table holding a row, drops a
+ * column in which a row holds a value, or changes a column's storage
+ * affinity fails, and so does one under which a row breaks a NOT NULL or
+ * UNIQUE constraint or a foreign key that `cur` adds; after a failed push,
+ * the schema and the rows are as before (law "a failed push changes
+ * nothing": push's docs, "A push that would drop a table or column holding
+ * rows fails and applies nothing", "the transaction is rolled back";
+ * rebuild_data.rs, "A diff that changes a column's affinity therefore
+ * fails"). "Holding rows" is read as drizzle-kit's push reads it, a value
+ * that is not NULL (decision by Daiji Yamashita (GitHub Daiius), 2026-12-10,
+ * replacing the earlier reading, any row). After a push, whether it succeeds
+ * or fails, the connection enforces foreign keys exactly when it did before
+ * (law "push restores foreign-key enforcement": decision by Daiji Yamashita
+ * (GitHub Daiius), 2026-12-10, by the docs of `migrate`, which suspends
+ * enforcement the same way: "enforcement is restored afterwards").
  *
  * The model is a pure function of the plan. It finds the refusals and the
- * NOT NULL violations; with none, it gives the rows of `cur`. The driver runs
+ * broken constraints; with none, it gives the rows of `cur`. The driver runs
  * the plan through the harness, which reads the schema and the rows with
- * SQLite's own catalog (`PRAGMA table_info`, `foreign_key_list`), not with
- * drizzle's introspection, and reads `PRAGMA schema_version` around the
- * second push. The schema is compared with a new database pushed the same
- * schema, so the oracle does not restate how SQLite spells a declaration.
- * Column order is not compared: a column added with `ALTER TABLE` comes last.
- * The harness pushes `cur` with `push_with`, answering push's rename
- * questions: every table and column that `cur` adds is created. Without the
- * answers, a push that drops one table and adds another fails, asking which
- * it is, as push's docs say.
+ * SQLite's own catalog (`PRAGMA table_xinfo`, `foreign_key_list`,
+ * `index_list`), not with drizzle's introspection, reads `PRAGMA
+ * schema_version` around the second push, and reads `PRAGMA foreign_keys` on
+ * drizzle's connection around the push. The schema is compared twice: its
+ * structure (tables, columns with NOT NULL and generation, unique
+ * constraints, indexes, foreign keys) with the one the model gives for the
+ * plan's schema, and the whole catalog with a new database pushed the same
+ * schema, so that the oracle does not restate how SQLite spells a
+ * declaration, nor trusts a target that the code under test made alone. A
+ * `CURRENT_TIMESTAMP` value must fall within the
+ * request. Column order is not compared: a column added with `ALTER TABLE`
+ * comes last. The harness answers push's rename questions through
+ * `push_with`: the renames the history makes, and every other table and
+ * column that `cur` adds is created. Without the answers, a push that drops
+ * one table and adds another fails, asking which it is, as push's docs say.
  *
- * Limits. SQLite only. The tables are `a` and `b`, with up to three columns
- * of every storage affinity, and `b` may point at `a` with a required
- * `ON DELETE CASCADE` key, the same in both schemas. No renames, and no
- * push without the rename answers; no indexes, no checks, no rebuild-data plans. When a refusal and
- * a NOT NULL violation both apply, the refusal is expected, and when both
- * refusals apply, either. A schema built with `ColumnDef::primary_key()`
- * instead of a `PrimaryKey` entity never converges; the harness builds what
+ * Limits. SQLite only. The tables are `a` (which may be renamed `c`) and
+ * `b`, with up to three columns of every storage affinity; `b` has `a_id`,
+ * which may be a foreign key to `a` with `ON DELETE CASCADE` or `NO ACTION`.
+ * A column may be unique, indexed, generated as `id * 2` (stored or virtual,
+ * with no NOT NULL, default, constraint or index), or have a constant or
+ * `CURRENT_TIMESTAMP` default (then not unique); a column that is generated
+ * on either side keeps its type. No composite keys or indexes, partial
+ * indexes, checks, views or rebuild-data plans. When a refusal and a broken
+ * constraint both apply, the refusal is expected, and when both refusals
+ * apply, either. A schema built with `ColumnDef::primary_key()` instead of a
+ * `PrimaryKey` entity never converges; the harness builds what
  * `#[SQLiteTable]` builds.
  */
 import { afterAll } from 'vitest'
 import { differs, oracleProperty, pass, type Observation, type Verdict } from '@tanstack/oracles'
-import { close, run, textAsOne, type Answer } from './harness'
-import {
-  historyArb,
-  model,
-  resolve,
-  type ColType,
-  type Expected,
-  type History,
-  type Plan,
-  type RowGen,
-  type SlotGen,
-  type Spec,
-  type TableGen,
-} from './pushModel'
+import { close, textAsOne } from './harness'
+import { answer, corrupt, driver, histories, kind, reached } from './histories'
+import { catalogStructure, model, resolve, structureOf, type Expected, type History, type Plan } from './pushModel'
 
-// --- driver ---
-
-const driver = async (plan: Plan, observe: (checkpoint: string, value: unknown) => void) => {
-  observe('push', await run(plan))
-}
 afterAll(close)
+
+const resolvePush = (h: History) => resolve(h, 'push')
 
 // --- checks ---
 
 const LAW_CONVERGE = 'push converges'
 const LAW_KEEP = 'push keeps the data'
 const LAW_FAIL = 'a failed push changes nothing'
+const LAW_FK = 'push restores foreign-key enforcement'
 
-const answer = (o: ReadonlyArray<Observation>) => o.find((x) => x.checkpoint === 'push')?.value as Answer | undefined
-const kind = (r: string | undefined) => (r?.startsWith('error: ') ? 'error' : r)
 
-const checkConverge = (_p: Plan, o: ReadonlyArray<Observation>, e: Expected): Verdict => {
+const checkConverge = (p: Plan, o: ReadonlyArray<Observation>, e: Expected): Verdict => {
   if (e.allowed[0] !== 'ok') return pass
   const a = answer(o)
   return (
-    differs('push', LAW_CONVERGE, a?.setup, 'ok', 'the starting database was made') ??
-    differs('push', LAW_CONVERGE, a?.result, 'ok', 'result') ??
-    differs('push', LAW_CONVERGE, textAsOne(a?.schema), textAsOne(a?.createdCur), 'schema, against a new database pushed cur (TEXT types as one)') ??
-    differs('push', LAW_CONVERGE, a?.again?.result, 'ok', 'second push: result') ??
-    differs('push', LAW_CONVERGE, a?.again?.schemaChanged, false, 'second push: schema changed') ??
+    differs('apply', LAW_CONVERGE, a?.setup, 'ok', 'the starting database was made') ??
+    differs('apply', LAW_CONVERGE, a?.result, 'ok', 'result') ??
+    differs('apply', LAW_CONVERGE, catalogStructure(a?.schema), structureOf(p.cur), 'tables, columns (NOT NULL, generated), unique constraints, indexes and foreign keys, against cur') ??
+    differs('apply', LAW_CONVERGE, textAsOne(a?.schema), textAsOne(a?.createdCur), 'schema, against a new database pushed cur (TEXT types as one)') ??
+    differs('apply', LAW_CONVERGE, a?.again?.result, 'ok', 'second push: result') ??
+    differs('apply', LAW_CONVERGE, a?.again?.schemaChanged, false, 'second push: schema changed') ??
     pass
   )
 }
@@ -119,234 +132,55 @@ const checkKeep = (_p: Plan, o: ReadonlyArray<Observation>, e: Expected): Verdic
   if (e.allowed[0] !== 'ok') return pass
   const a = answer(o)
   return (
-    differs('push', LAW_KEEP, a?.setup, 'ok', 'the starting database was made') ??
-    differs('push', LAW_KEEP, a?.rows, e.rows, 'rows') ??
+    differs('apply', LAW_KEEP, a?.setup, 'ok', 'the starting database was made') ??
+    differs('apply', LAW_KEEP, a?.rows, e.rows, 'rows (a timestamp within the request as <now>)') ??
     pass
   )
 }
 
-const checkFail = (_p: Plan, o: ReadonlyArray<Observation>, e: Expected): Verdict => {
+const checkFail = (p: Plan, o: ReadonlyArray<Observation>, e: Expected): Verdict => {
   if (e.allowed[0] === 'ok') return pass
   const a = answer(o)
   const k = kind(a?.result)
   return (
-    differs('push', LAW_FAIL, a?.setup, 'ok', 'the starting database was made') ??
+    differs('apply', LAW_FAIL, a?.setup, 'ok', 'the starting database was made') ??
     (k !== undefined && (e.allowed as ReadonlyArray<string>).includes(k)
       ? undefined
-      : differs('push', LAW_FAIL, a?.result, e.allowed.join(' or '), 'result')) ??
-    differs('push', LAW_FAIL, a?.schema, a?.createdPrev, 'schema, against a new database pushed prev') ??
-    differs('push', LAW_FAIL, a?.rows, e.rows, 'rows') ??
+      : differs('apply', LAW_FAIL, a?.result, e.allowed.join(' or '), 'result')) ??
+    differs('apply', LAW_FAIL, catalogStructure(a?.schema), structureOf(p.prev), 'tables, columns (NOT NULL, generated), unique constraints, indexes and foreign keys, against prev') ??
+    differs('apply', LAW_FAIL, a?.schema, a?.createdPrev, 'schema, against a new database pushed prev') ??
+    differs('apply', LAW_FAIL, a?.rows, e.rows, 'rows') ??
     pass
   )
 }
 
-// --- reach ---
-
-const STATES = [
-  'add a nullable column',
-  'add a NOT NULL column with a default',
-  'add a NOT NULL column to an empty table',
-  'change a type within its affinity',
-  'respell a TEXT type',
-  'set NOT NULL',
-  'drop NOT NULL',
-  'change a default',
-  'rebuild under rows that point at it',
-  'add a table',
-  'drop an empty table',
-  'drop a column of an empty table',
-  'no change',
-  'drop a table with rows',
-  'drop a column with values',
-  'drop a column whose values are all NULL',
-  'change affinity',
-  'set NOT NULL over a NULL',
-  'add a NOT NULL column without a default to rows',
-]
-
-/** `a` is rebuilt (one of its columns changes) while `b` rows point at it, and the push goes through. */
-const rebuildUnderRows = (plan: Plan, e: Expected) => {
-  const a = plan.prev.tables.find((t) => t.name === 'a')
-  const b = plan.prev.tables.find((t) => t.name === 'b')
-  const a2 = plan.cur.tables.find((t) => t.name === 'a')
-  if (!a || !a2 || !b?.fk || (plan.rows.b ?? []).length === 0 || e.allowed[0] !== 'ok') return false
-  const sig = (cs: typeof a.columns) => JSON.stringify(cs.map((c) => [c.name, c.type, c.notNull, c.default]))
-  return sig(a.columns) !== sig(a2.columns)
+const checkFk = (p: Plan, o: ReadonlyArray<Observation>): Verdict => {
+  const a = answer(o)
+  return (
+    differs('apply', LAW_FK, a?.setup, 'ok', 'the starting database was made') ??
+    differs('apply', LAW_FK, a?.fkBefore, p.fkOn, 'enforcement before the push, as the history set it') ??
+    differs('apply', LAW_FK, a?.fkAfter, p.fkOn, 'enforcement after the push') ??
+    pass
+  )
 }
 
-const reached = (plan: Plan, _t: ReadonlyArray<Observation>, e: Expected) => {
-  const out = new Set(e.events.filter((v) => STATES.includes(v)))
-  if (rebuildUnderRows(plan, e)) out.add('rebuild under rows that point at it')
-  return out
-}
+// --- the properties ---
 
-// --- constructed histories ---
-
-const spec = (type: ColType, notNull = false, def: number | null = null): Spec => ({ type, notNull, default: def })
-const absent: SlotGen = { prev: null, cur: 'drop' }
-const table = (prev: boolean, cur: boolean, cols: Partial<TableGen['cols']> = {}): TableGen => ({
-  prev,
-  cur,
-  cols: { x: absent, y: absent, z: absent, ...cols },
-})
-const row = (id: number, v: Partial<RowGen['v']> = {}, ref = 0): RowGen => ({ id, v: { x: null, y: null, z: null, ...v }, ref })
-const none: TableGen = table(false, false)
-
-const constructed: Array<{ name: string; enters: string[]; build: (h: History) => History }> = [
-  {
-    name: 'add and change columns under rows',
-    enters: [
-      'add a nullable column',
-      'add a NOT NULL column with a default',
-      'change a type within its affinity',
-      'set NOT NULL',
-      'drop NOT NULL',
-      'change a default',
-    ],
-    build: (): History => ({
-      fk: false,
-      tables: {
-        a: table(true, true, {
-          x: { prev: spec('integer'), cur: 'same' },
-          y: { prev: spec('integer'), cur: spec('bigint', true, 1) },
-          z: { prev: null, cur: spec('text') },
-        }),
-        b: table(true, true, {
-          x: { prev: null, cur: spec('integer', true, 2) },
-          y: { prev: spec('text', true), cur: spec('varchar(8)', true) },
-          z: { prev: spec('integer', true, 1), cur: spec('integer') },
-        }),
-      },
-      rows: { a: [row(1, { x: 1, y: 2 }), row(2, { x: 3, y: 0 })], b: [row(1, { y: 1, z: 2 })] },
-    }),
-  },
-  {
-    name: 'respell a TEXT type',
-    enters: ['respell a TEXT type'],
-    build: (): History => ({
-      fk: false,
-      tables: { a: table(true, true, { x: { prev: spec('varchar(8)', false, 1), cur: spec('text', false, 1) } }), b: none },
-      rows: { a: [row(1, { x: 2 })], b: [] },
-    }),
-  },
-  {
-    name: 'rebuild a table that rows point at',
-    enters: ['rebuild under rows that point at it', 'change a type within its affinity'],
-    build: (): History => ({
-      fk: true,
-      tables: {
-        a: table(true, true, { x: { prev: spec('integer'), cur: spec('bigint', false, 3) } }),
-        b: table(true, true, { y: { prev: spec('text'), cur: 'same' } }),
-      },
-      rows: { a: [row(1, { x: 1 }), row(2)], b: [row(1, { y: 0 }, 0), row(2, {}, 1)] },
-    }),
-  },
-  {
-    name: 'drops from empty tables',
-    enters: ['drop a column of an empty table', 'drop an empty table', 'add a NOT NULL column to an empty table'],
-    build: (): History => ({
-      fk: false,
-      tables: {
-        a: table(true, true, { x: { prev: spec('integer'), cur: 'drop' }, y: { prev: null, cur: spec('text', true) } }),
-        b: table(true, false, { x: { prev: spec('integer'), cur: 'same' } }),
-      },
-      rows: { a: [], b: [] },
-    }),
-  },
-  {
-    name: 'a new table beside one that stays',
-    enters: ['add a table'],
-    build: (): History => ({
-      fk: false,
-      tables: { a: table(true, true, { x: { prev: spec('text'), cur: 'same' } }), b: table(false, true) },
-      rows: { a: [row(1, { x: 2 })], b: [] },
-    }),
-  },
-  {
-    name: 'no change',
-    enters: ['no change'],
-    build: (): History => ({
-      fk: true,
-      tables: { a: table(true, true, { x: { prev: spec('integer', true, 0), cur: 'same' } }), b: table(true, true) },
-      rows: { a: [row(1, { x: 1 })], b: [row(1)] },
-    }),
-  },
-  {
-    name: 'drop a table with rows',
-    enters: ['drop a table with rows'],
-    build: (): History => ({
-      fk: false,
-      tables: { a: table(true, true), b: table(true, false, { x: { prev: spec('integer'), cur: 'same' } }) },
-      rows: { a: [], b: [row(1, { x: 1 })] },
-    }),
-  },
-  {
-    name: 'drop a column with values',
-    enters: ['drop a column with values'],
-    build: (): History => ({
-      fk: false,
-      tables: { a: table(true, true, { x: { prev: spec('integer'), cur: 'drop' }, y: { prev: spec('text'), cur: 'same' } }), b: none },
-      rows: { a: [row(1, { x: 1, y: 1 })], b: [] },
-    }),
-  },
-  {
-    name: 'drop a column whose values are all NULL',
-    enters: ['drop a column whose values are all NULL'],
-    build: (): History => ({
-      fk: false,
-      tables: { a: table(true, true, { x: { prev: spec('integer'), cur: 'drop' }, y: { prev: spec('text'), cur: 'same' } }), b: none },
-      rows: { a: [row(1, { y: 1 }), row(2, { y: 2 })], b: [] },
-    }),
-  },
-  {
-    name: 'change affinity',
-    enters: ['change affinity'],
-    build: (): History => ({
-      fk: false,
-      tables: { a: table(true, true, { x: { prev: spec('integer'), cur: spec('text') } }), b: none },
-      rows: { a: [row(1, { x: 2 })], b: [] },
-    }),
-  },
-  {
-    name: 'NOT NULL with no value for a row',
-    enters: ['set NOT NULL over a NULL', 'add a NOT NULL column without a default to rows'],
-    build: (): History => ({
-      fk: false,
-      tables: {
-        a: table(true, true, { x: { prev: spec('integer'), cur: spec('integer', true, 0) }, y: { prev: null, cur: spec('integer', true) } }),
-        b: none,
-      },
-      rows: { a: [row(1), row(2, { x: 1 })], b: [] },
-    }),
-  },
-]
-
-const histories = {
-  arbitrary: historyArb,
-  states: STATES,
-  runs: 50,
-  fixedSeeds: [20261210],
-  constructed,
-}
-
-// --- calibrations ---
-
-const corrupt = (change: (a: Answer) => Answer) => (trace: ReadonlyArray<Observation>) =>
-  trace.map((x) => (x.checkpoint === 'push' ? { ...x, value: change(x.value as Answer) } : x))
+const LIMITS =
+  'SQLite only; tables a (may be renamed c) and b, up to three columns of every storage affinity, each maybe unique, indexed, generated (id * 2) or with a constant or CURRENT_TIMESTAMP default; b.a_id maybe a foreign key to a (CASCADE or NO ACTION); renames answered through push_with, other new tables and columns answered "created". No composite keys or indexes, partial indexes, checks, views or rebuild-data plans; a column generated on either side keeps its type. Column order is not compared.'
 
 oracleProperty({
   id: 'drizzle-push-converges',
   owns: ['src/harness.ts'],
   law: {
     statement:
-      'For every schema prev, rows, and schema cur, a push of cur that no refusal and no NOT NULL constraint stops succeeds, leaves the schema that a new database gets from one push of cur (declared types of TEXT affinity counting as one), and a second push of cur changes nothing.',
+      'For every schema prev, rows, rename answers, foreign-key enforcement and schema cur, a push of cur that no refusal and no constraint stops succeeds, leaves the schema that a new database gets from one push of cur (declared types of TEXT affinity counting as one), and a second push of cur changes nothing.',
     authority:
       'push\'s docs (src/builder/sqlite/rusqlite/mod.rs, Drizzle::push): "Changes the live database to match `schema`", "already in sync: no-op"; TEXT spellings: migrations/src/sqlite/collection.rs, canonical_sqlite_type ("TEXT-affinity spelling differences do not require a table rebuild"), read into the law by decision of Daiji Yamashita (GitHub Daiius), 2026-12-10',
-    limits:
-      'SQLite only; tables a and b, up to three columns of every storage affinity, an optional cascading key from b to a; no renames (rename questions are answered "created" through push_with), indexes, checks or rebuild-data plans. Column order is not compared.',
+    limits: LIMITS,
   },
   histories,
-  resolve,
+  resolve: resolvePush,
   model,
   reached,
   driver,
@@ -366,13 +200,13 @@ oracleProperty({
   owns: ['src/harness.ts'],
   law: {
     statement:
-      'For every schema prev, rows, and schema cur, after a push of cur that succeeds, each row keeps its id and the values of the columns that stay, a new column holds its default or NULL, and a new table is empty.',
+      'For every schema prev, rows, rename answers, foreign-key enforcement and schema cur, after a push of cur that succeeds, each row keeps its id and the values of the columns that stay, under their new names when renamed; a generated column holds its expression\'s value; a new column, or one that stops being generated, holds its default (the time of the push for CURRENT_TIMESTAMP) or NULL; and a new table is empty.',
     authority:
-      'push\'s docs ("Changes the live database to match `schema`"); migrations/src/sqlite/rebuild_data.rs, a rebuild copies the rows, and a change of affinity, which would reinterpret them, fails',
-    limits: 'The limits of "push converges" apply. Values are small numbers and one-letter strings.',
+      'push\'s docs ("Changes the live database to match `schema`"); migrations/src/sqlite/rebuild_data.rs, a rebuild copies the rows; RenameHints\' docs, "Rename hints that turn a drop + create into a rename"; generated columns: drizzle-kit\'s rebuild copies only columns generated on neither side, matched by decision of Daiji Yamashita (GitHub Daiius), 2026-12-10',
+    limits: `${LIMITS} Values are small numbers and one-letter strings.`,
   },
   histories,
-  resolve,
+  resolve: resolvePush,
   model,
   reached,
   driver,
@@ -392,14 +226,13 @@ oracleProperty({
   owns: ['src/harness.ts'],
   law: {
     statement:
-      'For every schema prev, rows, and schema cur, a push of cur that drops a table holding a row, drops a column of a table holding a row, changes a column\'s storage affinity, or adds or sets a NOT NULL column with no value for a row fails, and the schema and the rows are then as before.',
+      'For every schema prev, rows, rename answers, foreign-key enforcement and schema cur, a push of cur that drops a table holding a row, drops a column in which a row holds a value, changes a column\'s storage affinity, or leaves a row against a NOT NULL or UNIQUE constraint or a foreign key that cur adds fails, and the schema and the rows are then as before.',
     authority:
-      'push\'s docs: "A push that would drop a table or column holding rows fails and applies nothing", "the transaction is rolled back"; migrations/src/sqlite/rebuild_data.rs: "A diff that changes a column\'s affinity therefore fails unless a rebuild-data plan says how to convert it"; decision by Daiji Yamashita (GitHub Daiius), 2026-12-10: a table that holds a row refuses the drop of any of its columns, even one whose values are all NULL',
-    limits:
-      'The limits of "push converges" apply. When a refusal and a NOT NULL violation both apply, the refusal is expected; when both refusals apply, either is accepted. An error\'s message is not compared, only its kind.',
+      'push\'s docs: "A push that would drop a table or column holding rows fails and applies nothing", "the transaction is rolled back"; "holding rows" read as drizzle-kit\'s push reads it (a value that is not NULL), by decision of Daiji Yamashita (GitHub Daiius), 2026-12-10; migrations/src/sqlite/rebuild_data.rs: "A diff that changes a column\'s affinity therefore fails unless a rebuild-data plan says how to convert it"',
+    limits: `${LIMITS} When a refusal and a broken constraint both apply, the refusal is expected; when both refusals apply, either is accepted. An error's message is not compared, only its kind.`,
   },
   histories,
-  resolve,
+  resolve: resolvePush,
   model,
   reached,
   driver,
@@ -410,6 +243,32 @@ oracleProperty({
       law: LAW_FAIL,
       history: { constructed: 'drop a column with values' },
       corrupt: corrupt((a) => ({ ...a, schema: typeof a.createdCur === 'string' ? a.schema : a.createdCur })),
+    },
+  ],
+})
+
+oracleProperty({
+  id: 'drizzle-push-restores-foreign-keys',
+  owns: ['src/harness.ts'],
+  law: {
+    statement:
+      'For every schema prev, rows, rename answers, foreign-key enforcement and schema cur, after a push of cur, whether it succeeds or fails, drizzle\'s connection enforces foreign keys exactly when it did before the push.',
+    authority:
+      'decision by Daiji Yamashita (GitHub Daiius), 2026-12-10, by the docs of migrate (src/builder/sqlite/rusqlite/mod.rs, Drizzle::migrate), which suspends enforcement the same way: "enforcement is switched off around the whole transaction instead ... and enforcement is restored afterwards"',
+    limits: `${LIMITS} Only PRAGMA foreign_keys on drizzle's connection is read.`,
+  },
+  histories,
+  resolve: resolvePush,
+  model,
+  reached,
+  driver,
+  check: checkFk,
+  calibrations: [
+    {
+      name: 'enforcement left switched',
+      law: LAW_FK,
+      history: { constructed: 'rebuild a table that rows point at' },
+      corrupt: corrupt((a) => ({ ...a, fkAfter: !a.fkBefore })),
     },
   ],
 })

@@ -18,7 +18,7 @@ const ROOT = path.resolve(import.meta.dirname, '..')
 const TARGET = path.join(ROOT, 'harness/target/schemata-build')
 const TABLE = path.join(TARGET, 'table')
 const BINARY = path.join(TARGET, 'debug/drizzle-oracle-harness')
-const ORACLE = 'src/push.oracle.test.ts'
+const ORACLES = ['src/push.oracle.test.ts', 'src/migrate.oracle.test.ts']
 /**
  * The judging tests: every push law's fixed-seed and constructed tests,
  * except those that fail with no mutant active (a failing law judges
@@ -27,7 +27,7 @@ const ORACLE = 'src/push.oracle.test.ts'
  * run to run, so they can meet a known failure by chance, and a kill that
  * only a random campaign finds does not count anyway.
  */
-const ALL = '^drizzle-push-(?!.*random seed)'
+const ALL = '^drizzle-(?:push|migrate)-(?!.*random seed)'
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 let PROPERTIES = ALL
 const RUN_MS = 10 * 60_000
@@ -80,7 +80,7 @@ function runOracles(name: string, env: Record<string, string>, bail = true): Pro
   return new Promise((resolve) => {
     const child = spawn(
       'pnpm',
-      ['exec', 'vitest', 'run', ORACLE, '-t', PROPERTIES, ...(bail ? ['--bail=1'] : []), '--reporter=json', `--outputFile=${report}`],
+      ['exec', 'vitest', 'run', ...ORACLES, '-t', PROPERTIES, ...(bail ? ['--bail=1'] : []), '--reporter=json', `--outputFile=${report}`],
       {
         cwd: ROOT,
         detached: true,
@@ -98,6 +98,7 @@ function runOracles(name: string, env: Record<string, string>, bail = true): Pro
       const failed = new Set<string>()
       const failedTests: string[] = []
       let passed = false
+      let unrun = 0
       if (existsSync(report)) {
         const r = JSON.parse(readFileSync(report, 'utf8')) as {
           success: boolean
@@ -105,11 +106,20 @@ function runOracles(name: string, env: Record<string, string>, bail = true): Pro
         }
         passed = r.success
         for (const f of r.testResults)
-          for (const a of f.assertionResults)
+          for (const a of f.assertionResults) {
+            if (a.status === 'pending') unrun++
             if (a.status === 'failed') {
               failed.add(a.ancestorTitles[0])
               failedTests.push(`${a.ancestorTitles[0]} ${a.title}`)
             }
+          }
+        // --bail can stop a run before the JSON report records the failure
+        // that stopped it: the rest is `pending`, and nothing failed. Such a
+        // run judged nothing; the caller runs it again without --bail.
+        if (unrun > 0 && failed.size === 0) {
+          passed = false
+          note ??= 'cancelled'
+        }
       }
       const rec = existsSync(record)
         ? readFileSync(record, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Run['record'][number])
@@ -122,7 +132,7 @@ function runOracles(name: string, env: Record<string, string>, bail = true): Pro
 console.log(`schemata: ${mutants.length} mutants in ${new Set(mutants.map((m) => m.function)).size} functions; baseline run`)
 const first = await runOracles('baseline-all', {}, false)
 if (first.failedTests.length > 0) {
-  PROPERTIES = `^(?!(?:${first.failedTests.map(escape).join('|')})$)drizzle-push-(?!.*random seed)`
+  PROPERTIES = `^(?!(?:${first.failedTests.map(escape).join('|')})$)drizzle-(?:push|migrate)-(?!.*random seed)`
   console.log(`schemata: ${first.failedTests.length} tests fail with no mutant active and judge nothing:`)
   for (const t of first.failedTests) console.log(`  ${t}`)
 }
@@ -159,9 +169,12 @@ let done = 0
 await Promise.all(
   Array.from({ length: jobs }, async () => {
     for (let m = todo[next++]; m; m = todo[next++]) {
-      const r = await runOracles(String(m.id), { SCHEMATA_ACTIVE: String(m.id), SCHEMATA_BUDGET: String(budget) })
+      const env = { SCHEMATA_ACTIVE: String(m.id), SCHEMATA_BUDGET: String(budget) }
+      let r = await runOracles(String(m.id), env)
+      if (r.note === 'cancelled') r = await runOracles(`${m.id}-whole`, env, false)
       const exceeded = r.record.some((x) => x.exceeded)
-      const outcome = r.note === 'timeout' ? 'killed (timeout)' : r.passed ? 'gap' : exceeded ? 'killed (budget)' : 'killed'
+      const outcome =
+        r.note === 'timeout' ? 'killed (timeout)' : r.note === 'cancelled' ? 'unjudged (cancelled twice)' : r.passed ? 'gap' : exceeded ? 'killed (budget)' : 'killed'
       results.push({ mutant: m, outcome, laws: r.failed, seconds: r.seconds })
       done++
       console.log(`  [${done}/${todo.length}] ${m.id} ${m.function} ${m.operator}: ${outcome}${r.failed.length ? ` by ${r.failed.join(', ')}` : ''} (${r.seconds.toFixed(0)}s)`)

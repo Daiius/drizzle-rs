@@ -155,10 +155,14 @@ gap を「等価な改変」と呼んで片付けることはしません。
 - **random seed は捨てない。** fixed seed では届かない食い違いを、random seed が拾うことがある（drizzle-rs の TEXT の型名）。拾ったら、構成した履歴にして残す。
 - **let-chain の中の条件は改変されない。** `if x && let Ok(..) = ..` の `x` は書き換わらないので、対になる処理の片側だけが改変される（drizzle-rs の外部キーの停止と復元）。
 - **probe のビルド先を tmpfs に置かない。** `target/` は数 GB になり、`/tmp` を埋めてリンカが Bus error で落ちた。
+- **比べる相手を、検査対象のコードだけで作らない。** 「`cur` から新しく作った DB」と比べるだけだと、両方を同じように壊す改変（drizzle-rs では index をすべて落とす改変）が通る。model が予想した構造（表・列・制約・index・外部キー）とも比べる。
+- **`--bail=1` の実行で、失敗が JSON の報告に載らないことがある。** 残りは `pending` になり、`success` は true のまま。まとめ役は、失敗がないのに `pending` が残った実行を `--bail` なしでやり直す（drizzle-rs で 220 回中 3 回。Toasty と #108 のまとめ役も同じ作りなので、gap の数が多めに出ていた可能性がある）。
+- **trace に時刻を入れない。** 同じ履歴の trace が実行ごとに変わり、determinism の検査が落ちる。`CURRENT_TIMESTAMP` のような値は、driver の中で「要求の時間窓に入っているか」を確かめて記号に置き換え、時刻そのものは観測しない。
+- **law を決める前に、原典があれば読む。** drizzle-rs は drizzle-kit に合わせることを目的にしている。原典（drizzle-kit 1.x の push）を読んだら、先に決めた law（値がすべて NULL の列も拒む）が原典と食い違っていた。
 
 ## 4. drizzle-rs への当てはめ
 
-実際に作ったものは [README.md](README.md) と `src/push.oracle.test.ts` にあります。以下は着手前の案です。
+実際に作ったものは [README.md](README.md)、`src/push.oracle.test.ts`、`src/migrate.oracle.test.ts` にあり、結果は [RESULTS.md](RESULTS.md) にあります。以下は着手前の案です。
 
 - 対象: `drizzle-migrations` の差分生成
   - `sqlite::compute_migration(prev: &SQLiteDDL, cur: &SQLiteDDL) -> MigrationDiff`

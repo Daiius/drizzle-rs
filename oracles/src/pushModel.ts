@@ -1,11 +1,14 @@
-// The history grammar and the model for the push oracles
-// (push.oracle.test.ts). Test-free, so that scripts/measure.ts can sample it.
+// The history grammar and the model for the push and migrate oracles
+// (push.oracle.test.ts, migrate.oracle.test.ts). Test-free, so that
+// scripts/measure.ts can sample it.
 //
-// A history is two schemas over the tables `a` and `b` (the schema pushed
-// first, `prev`, and the one pushed next, `cur`) and the rows inserted between
-// the two pushes. Each table has an `id` primary key and up to three columns
-// (`x`, `y`, `z`); `b` may also have `a_id`, a required foreign key to `a.id`
-// with `ON DELETE CASCADE`, in both schemas or in neither.
+// A history is two schemas over the tables `a` and `b` (the schema made
+// first, `prev`, and the one applied next, `cur`), the rows inserted between
+// the two, the rename answers, and whether drizzle's connection enforces
+// foreign keys when `cur` is applied. Each table has an `id` primary key and
+// up to three columns (`x`, `y`, `z`); `b` also has `a_id INTEGER NOT NULL`,
+// which may be a foreign key to `a.id` in either schema. `a` may be renamed
+// `c`, and a column of a table may be renamed to another slot.
 
 import fc from 'fast-check'
 
@@ -13,6 +16,8 @@ import fc from 'fast-check'
 
 export const TABLES = ['a', 'b'] as const
 export type TableName = (typeof TABLES)[number]
+/** `a`'s name in `cur` when the history renames it. */
+export const RENAMED_A = 'c'
 export const SLOTS = ['x', 'y', 'z'] as const
 export type Slot = (typeof SLOTS)[number]
 
@@ -31,7 +36,7 @@ export type Affinity = 'INTEGER' | 'TEXT' | 'BLOB' | 'REAL' | 'NUMERIC'
  * "CHAR", "CLOB" or "TEXT" gives TEXT; "BLOB" or no type gives BLOB; "REAL",
  * "FLOA" or "DOUB" gives REAL; anything else NUMERIC.
  */
-export const affinity = (t: ColType): Affinity => {
+export const affinity = (t: string): Affinity => {
   const u = t.toUpperCase()
   if (u.includes('INT')) return 'INTEGER'
   if (/CHAR|CLOB|TEXT/.test(u)) return 'TEXT'
@@ -40,11 +45,22 @@ export const affinity = (t: ColType): Affinity => {
   return 'NUMERIC'
 }
 
-/** A column's declaration. `default` is a small number, rendered per type. */
+export type Generation = 'stored' | 'virtual'
+export type OnDelete = 'cascade' | 'no action'
+
+/**
+ * A column's declaration. `default` is a small number, rendered per type, or
+ * `now` (`CURRENT_TIMESTAMP`). A generated column is `GENERATED ALWAYS AS
+ * (id * 2)`, and has no NOT NULL, default, unique constraint or index; a
+ * column with a `now` default is not unique (see `norm`).
+ */
 export interface Spec {
   readonly type: ColType
   readonly notNull: boolean
-  readonly default: number | null
+  readonly default: number | 'now' | null
+  readonly unique: boolean
+  readonly index: boolean
+  readonly generated: Generation | null
 }
 
 /** One column slot of a table: its declaration before, and after (`same`, `drop`, or a new one). */
@@ -57,9 +73,11 @@ export interface TableGen {
   readonly prev: boolean
   readonly cur: boolean
   readonly cols: Readonly<Record<Slot, SlotGen>>
+  /** Rename the column in the first slot to the second (when the first is in `prev` and the second is not). */
+  readonly rename: readonly [Slot, Slot] | null
 }
 
-/** A row: its id, a small value per slot (rendered per type), and which `a` row it points at (`b` only). */
+/** A row: its id, a small value per slot (rendered per type), and which `a` row it points at (`b` only; 3 points nowhere when `b` has no key in `prev`). */
 export interface RowGen {
   readonly id: number
   readonly v: Readonly<Record<Slot, number | null>>
@@ -67,7 +85,12 @@ export interface RowGen {
 }
 
 export interface History {
-  readonly fk: boolean
+  /** `b`'s foreign key to `a` in each schema, by its ON DELETE action, or none. */
+  readonly fk: { readonly prev: OnDelete | null; readonly cur: OnDelete | null }
+  /** Rename `a` to `c` (when `a` is in both schemas). */
+  readonly renameA: boolean
+  /** drizzle's connection enforces foreign keys when `cur` is applied. */
+  readonly fkOn: boolean
   readonly tables: Readonly<Record<TableName, TableGen>>
   readonly rows: Readonly<Record<TableName, ReadonlyArray<RowGen>>>
 }
@@ -76,16 +99,28 @@ const small = fc.integer({ min: 0, max: 3 })
 const specArb: fc.Arbitrary<Spec> = fc.record({
   type: fc.constantFrom(...TYPES),
   notNull: fc.boolean(),
-  default: fc.option(small, { nil: null }),
+  default: fc.option(fc.oneof({ weight: 4, arbitrary: small }, { weight: 1, arbitrary: fc.constant('now' as const) }), { nil: null }),
+  unique: fc.boolean(),
+  index: fc.boolean(),
+  generated: fc.oneof(
+    { weight: 6, arbitrary: fc.constant(null) },
+    { weight: 1, arbitrary: fc.constant('stored' as const) },
+    { weight: 1, arbitrary: fc.constant('virtual' as const) },
+  ),
 })
 const slotArb: fc.Arbitrary<SlotGen> = fc.record({
   prev: fc.option(specArb, { nil: null }),
   cur: fc.oneof(fc.constant('same' as const), fc.constant('drop' as const), specArb),
 })
+const renameArb: fc.Arbitrary<readonly [Slot, Slot] | null> = fc.oneof(
+  { weight: 3, arbitrary: fc.constant(null) },
+  { weight: 1, arbitrary: fc.tuple(fc.constantFrom(...SLOTS), fc.constantFrom(...SLOTS)) },
+)
 const tableArb: fc.Arbitrary<TableGen> = fc.record({
   prev: fc.boolean(),
   cur: fc.boolean(),
   cols: fc.record({ x: slotArb, y: slotArb, z: slotArb }),
+  rename: renameArb,
 })
 const rowArb: fc.Arbitrary<RowGen> = fc.record({
   id: fc.integer({ min: 1, max: 3 }),
@@ -93,9 +128,12 @@ const rowArb: fc.Arbitrary<RowGen> = fc.record({
   ref: small,
 })
 const rowsArb = fc.uniqueArray(rowArb, { maxLength: 3, selector: (r) => r.id })
+const onDeleteArb = fc.option(fc.constantFrom<OnDelete>('cascade', 'no action'), { nil: null })
 
 export const historyArb: fc.Arbitrary<History> = fc.record({
-  fk: fc.boolean(),
+  fk: fc.record({ prev: onDeleteArb, cur: onDeleteArb }),
+  renameA: fc.boolean(),
+  fkOn: fc.oneof({ weight: 3, arbitrary: fc.constant(true) }, { weight: 1, arbitrary: fc.constant(false) }),
   tables: fc.record({ a: tableArb, b: tableArb }),
   rows: fc.record({ a: rowsArb, b: rowsArb }),
 })
@@ -104,117 +142,261 @@ export const historyArb: fc.Arbitrary<History> = fc.record({
 
 export type Value = number | string | null
 export type Row = Readonly<Record<string, Value>>
+/** The default `now`, as the harness takes it. */
+export const NOW_SQL = { sql: 'CURRENT_TIMESTAMP' } as const
 export interface Column {
-  readonly name: Slot
+  readonly name: string
   readonly type: ColType
   readonly notNull: boolean
-  readonly default: Value
+  readonly default: Value | typeof NOW_SQL
+  readonly unique: boolean
+  readonly index: boolean
+  readonly generated: Generation | null
 }
 export interface Table {
-  readonly name: TableName
+  readonly name: string
+  /** The table has `a_id INTEGER NOT NULL` (`b`). */
+  readonly link: boolean
+  readonly fk: { readonly table: string; readonly onDelete: OnDelete } | null
   readonly columns: ReadonlyArray<Column>
-  readonly fk: boolean
 }
 export interface Schema {
   readonly tables: ReadonlyArray<Table>
 }
+export interface Renames {
+  readonly tables: ReadonlyArray<readonly [string, string]>
+  /** `[table, from, to]`, the table by its name in `cur`. */
+  readonly columns: ReadonlyArray<readonly [string, string, string]>
+}
 export interface Plan {
+  readonly op: 'push' | 'migrate'
   readonly prev: Schema
-  readonly rows: Readonly<Partial<Record<TableName, ReadonlyArray<Row>>>>
+  /** The rows inserted after `prev`, by table, in id order; generated columns are not inserted. */
+  readonly rows: Readonly<Record<string, ReadonlyArray<Row>>>
   readonly cur: Schema
+  readonly renames: Renames
+  readonly fkOn: boolean
 }
 
 /** A small number as a value of the type: a letter for TEXT affinity, the number itself otherwise. */
 const render = (t: ColType, n: number): Value => (affinity(t) === 'TEXT' ? String.fromCharCode(97 + n) : n)
 
+/** The rules of the declaration (see `Spec`). */
+const norm = (s: Spec): Spec =>
+  s.generated
+    ? { ...s, notNull: false, default: null, unique: false, index: false }
+    : s.default === 'now'
+      ? { ...s, unique: false }
+      : s
+
 const column = (name: Slot, s: Spec): Column => ({
   name,
   type: s.type,
   notNull: s.notNull,
-  default: s.default === null ? null : render(s.type, s.default),
+  default: s.default === null ? null : s.default === 'now' ? NOW_SQL : render(s.type, s.default),
+  unique: s.unique,
+  index: s.index,
+  generated: s.generated,
 })
 
-/** A table that `b`'s foreign key points at is present in both schemas. */
+/** A table that `b`'s foreign key points at is present. */
 const present = (h: History, t: TableName, side: 'prev' | 'cur') =>
-  h.tables[t][side] || (t === 'a' && h.fk && h.tables.b[side])
+  h.tables[t][side] || (t === 'a' && h.fk[side] !== null && h.tables.b[side])
 
 const curSpec = (g: SlotGen): Spec | null => (g.cur === 'same' ? g.prev : g.cur === 'drop' ? null : g.cur)
 
-const schema = (h: History, side: 'prev' | 'cur'): Schema => ({
-  tables: TABLES.filter((t) => present(h, t, side)).map((t) => ({
+/** The column rename of a table, when it applies: the table is in both schemas, the first slot is in `prev`, the second is not. */
+const columnRename = (h: History, t: TableName): readonly [Slot, Slot] | null => {
+  const r = h.tables[t].rename
+  if (!r || r[0] === r[1] || !present(h, t, 'prev') || !present(h, t, 'cur')) return null
+  return h.tables[t].cols[r[0]].prev && !h.tables[t].cols[r[1]].prev ? r : null
+}
+
+const renamesA = (h: History) => h.renameA && present(h, 'a', 'prev') && present(h, 'a', 'cur')
+
+const curName = (h: History, t: TableName) => (t === 'a' && renamesA(h) ? RENAMED_A : t)
+
+const prevSchema = (h: History): Schema => ({
+  tables: TABLES.filter((t) => present(h, t, 'prev')).map((t) => ({
     name: t,
-    fk: t === 'b' && h.fk,
+    link: t === 'b',
+    fk: t === 'b' && h.fk.prev ? { table: 'a', onDelete: h.fk.prev } : null,
     columns: SLOTS.flatMap((s) => {
-      const g = h.tables[t].cols[s]
-      const spec = side === 'prev' ? g.prev : curSpec(g)
-      return spec ? [column(s, spec)] : []
+      const p = h.tables[t].cols[s].prev
+      return p ? [column(s, norm(p))] : []
     }),
   })),
 })
 
 /**
- * The plan: the two schemas, and the rows rendered for `prev`, in id order. A NULL in a
- * NOT NULL column becomes 0 of its type; a `b` row points at an existing `a`
- * row, and there are no `b` rows when `b` has the key and `a` has no rows.
+ * `cur`: a renamed column takes its slot's new declaration, or keeps the old
+ * one when the slot says `drop`. A column that is generated on either side
+ * keeps its type (changing the type of a generated column is outside the
+ * grammar).
  */
-export const resolve = (h: History): Plan => {
-  const prev = schema(h, 'prev')
-  const rows: Partial<Record<TableName, ReadonlyArray<Row>>> = {}
+const curSchema = (h: History): Schema => ({
+  tables: TABLES.filter((t) => present(h, t, 'cur')).map((t) => {
+    const r = columnRename(h, t)
+    const cols = h.tables[t].cols
+    return {
+      name: curName(h, t),
+      link: t === 'b',
+      fk: t === 'b' && h.fk.cur ? { table: curName(h, 'a'), onDelete: h.fk.cur } : null,
+      columns: SLOTS.flatMap((s) => {
+        if (r && s === r[0]) return []
+        const from = r && s === r[1] ? r[0] : s
+        const g = cols[from]
+        const spec = curSpec(g) ?? (from !== s ? g.prev : null)
+        if (!spec) return []
+        let n = norm(spec)
+        const p = g.prev && norm(g.prev)
+        if (p && (p.generated || n.generated)) n = { ...n, type: p.type }
+        return [column(s, n)]
+      }),
+    }
+  }),
+})
+
+/**
+ * The plan: the two schemas, the renames, and the rows rendered for `prev`,
+ * in id order. A NULL in a NOT NULL column becomes 0 of its type; a value
+ * that repeats one above it in a unique column becomes NULL, or one no other
+ * row holds when the column is NOT NULL. A `b` row points at an existing `a`
+ * row, or, when `b` has no key in `prev`, nowhere when its `ref` is 3 or `a`
+ * has no rows; there are no `b` rows when `b` has the key and `a` has no rows.
+ */
+export const resolve = (h: History, op: Plan['op'] = 'push'): Plan => {
+  const prev = prevSchema(h)
+  const rows: Record<string, ReadonlyArray<Row>> = {}
+  const aIds = (present(h, 'a', 'prev') ? [...h.rows.a] : []).sort((x, y) => x.id - y.id).map((r) => r.id)
   for (const t of prev.tables) {
-    const aIds = (present(h, 'a', 'prev') ? h.rows.a : []).map((r) => r.id)
-    const gen = t.fk && aIds.length === 0 ? [] : h.rows[t.name]
+    const keyed = t.name === 'b' && t.fk !== null
+    const gen = keyed && aIds.length === 0 ? [] : h.rows[t.name as TableName]
+    const seen = new Map<string, Set<Value>>()
     rows[t.name] = [...gen].sort((x, y) => x.id - y.id).map((r) => {
       const row: Record<string, Value> = { id: r.id }
-      if (t.fk) row.a_id = aIds[r.ref % aIds.length]
+      if (t.link) row.a_id = keyed || (aIds.length > 0 && r.ref !== 3) ? aIds[r.ref % aIds.length] : 9
       for (const c of t.columns) {
-        const v = r.v[c.name]
-        row[c.name] = v === null ? (c.notNull ? render(c.type, 0) : null) : render(c.type, v)
+        if (c.generated) continue
+        const v = r.v[c.name as Slot]
+        let value = v === null ? (c.notNull ? render(c.type, 0) : null) : render(c.type, v)
+        if (c.unique && value !== null) {
+          const held = seen.get(c.name) ?? new Set<Value>()
+          if (held.has(value)) value = c.notNull ? render(c.type, 3 + r.id) : null
+          held.add(value)
+          seen.set(c.name, held)
+        }
+        row[c.name] = value
       }
       return row
     })
   }
-  return { prev, rows, cur: schema(h, 'cur') }
+  const renames: Renames = {
+    tables: renamesA(h) ? [['a', RENAMED_A]] : [],
+    columns: TABLES.flatMap((t) => {
+      const r = columnRename(h, t)
+      return r ? [[curName(h, t), r[0], r[1]] as const] : []
+    }),
+  }
+  return { op, prev, rows, cur: curSchema(h), renames, fkOn: h.fkOn }
 }
 
 // --- the model ---
 
-/** What a push of `cur` may answer: `ok`, or the kinds of failure the contract allows. */
+/** What applying `cur` may answer: `ok`, or the kinds of failure the contract allows. */
 export type Result = 'ok' | 'refused: data loss' | 'refused: affinity' | 'error'
+
+/** The value of `CURRENT_TIMESTAMP` at the change, which the model does not know: see `normalizeNow`. */
+export const NOW = '<now>'
 
 export interface Expected {
   /** The results the contract allows; one member when it allows one. */
   readonly allowed: ReadonlyArray<Result>
-  /** The rows after the push: those of `cur` on success, the inserted ones on failure. */
-  readonly rows: Readonly<Partial<Record<TableName, ReadonlyArray<Row>>>>
+  /** The rows after the change: those of `cur` on success, the inserted ones (with generated values) on failure. */
+  readonly rows: Readonly<Record<string, ReadonlyArray<Row>>>
+  /** The tables (`[table, null]`) and columns (`[table, column]`) the change drops, sorted; a column by its table's name in `cur`. */
+  readonly dataLoss: ReadonlyArray<readonly [string, string | null]>
   /** What the history does, for reach. */
   readonly events: ReadonlyArray<string>
 }
 
-const find = (s: Schema, t: TableName) => s.tables.find((x) => x.name === t)
+const find = (s: Schema, t: string) => s.tables.find((x) => x.name === t)
+
+/** A generated column's value, `id * 2`, under the column's affinity. */
+const generatedValue = (c: Column, id: number): Value => (affinity(c.type) === 'TEXT' ? String(id * 2) : id * 2)
+
+const defaultValue = (c: Column): Value => (c.default !== null && typeof c.default === 'object' ? NOW : c.default)
+
+/** The rows of a schema's tables, with each generated column's value. */
+const withGenerated = (s: Schema, rows: Plan['rows']): Record<string, ReadonlyArray<Row>> =>
+  Object.fromEntries(
+    s.tables.map((t) => [
+      t.name,
+      (rows[t.name] ?? []).map((r) => {
+        const row: Record<string, Value> = { ...r }
+        for (const c of t.columns) if (c.generated) row[c.name] = generatedValue(c, r.id as number)
+        return row
+      }),
+    ]),
+  )
+
+const sameDefault = (a: Column, b: Column) => JSON.stringify(a.default) === JSON.stringify(b.default)
+const isNow = (c: Column) => c.default !== null && typeof c.default === 'object'
 
 export const model = (plan: Plan): Expected => {
   const events: string[] = []
   const refusals = new Set<Result>()
   let violates = false
+  const before = withGenerated(plan.prev, plan.rows)
+  const tableTo = (name: string) => plan.renames.tables.find(([f]) => f === name)?.[1] ?? name
+  const tableFrom = (name: string) => plan.renames.tables.find(([, to]) => to === name)?.[0] ?? name
+  const columnTo = (table: string, name: string) => plan.renames.columns.find(([t, f]) => t === table && f === name)?.[2] ?? name
+  const columnFrom = (table: string, name: string) => plan.renames.columns.find(([t, , to]) => t === table && to === name)?.[1] ?? name
+  const dataLoss: Array<readonly [string, string | null]> = []
+  if (!plan.fkOn) events.push('apply with foreign keys off')
+
   for (const t of plan.prev.tables) {
-    const rows = plan.rows[t.name] ?? []
-    const after = find(plan.cur, t.name)
+    const rows = before[t.name] ?? []
+    const name = tableTo(t.name)
+    const after = find(plan.cur, name)
+    if (name !== t.name && rows.length > 0) {
+      const pointedAt = plan.prev.tables.some((o) => o.fk?.table === t.name && (plan.rows[o.name] ?? []).length > 0)
+      events.push(pointedAt ? 'rename a table that rows point at' : 'rename a table with rows')
+    }
     if (!after) {
-      // Dropping a table: refused when it holds a row (push's docs: "A push
-      // that would drop a table or column holding rows fails and applies
-      // nothing ... dropping an empty one goes ahead").
+      // Dropping a table: push refuses it when the table holds a row (push's
+      // docs: "A push that would drop a table or column holding rows fails
+      // and applies nothing ... dropping an empty one goes ahead"). A
+      // migration drops it (Plan::data_loss lists it).
       events.push(rows.length > 0 ? 'drop a table with rows' : 'drop an empty table')
-      if (rows.length > 0) refusals.add('refused: data loss')
+      dataLoss.push([t.name, null])
+      if (rows.length > 0 && plan.op === 'push') refusals.add('refused: data loss')
+      const child = plan.prev.tables.find((o) => o.fk?.table === t.name && o.fk.onDelete === 'no action')
+      if (child && !find(plan.cur, tableTo(child.name)) && rows.length > 0 && (before[child.name] ?? []).length > 0)
+        events.push('drop a parent and the child that points at it, with rows')
       continue
     }
     for (const c of t.columns) {
-      const next = after.columns.find((x) => x.name === c.name)
+      const nextName = columnTo(name, c.name)
+      const next = after.columns.find((x) => x.name === nextName)
+      if (nextName !== c.name && rows.length > 0) events.push('rename a column under rows')
       if (!next) {
-        // Dropping a column: refused when its table holds a row, whatever the
-        // column's values (decision by the owner, 2026-12-10).
-        const allNull = rows.length > 0 && rows.every((r) => r[c.name] === null)
-        events.push(rows.length === 0 ? 'drop a column of an empty table' : allNull ? 'drop a column whose values are all NULL' : 'drop a column with values')
-        if (rows.length > 0) refusals.add('refused: data loss')
+        // Dropping a column: push refuses it when a row holds a value in it
+        // (push's docs, "holding rows", read as drizzle-kit's push reads it:
+        // `select 1 ... where <column> is not null limit 1`; decision by the
+        // owner, 2026-12-10). A migration drops it.
+        const held = rows.some((r) => r[c.name] !== null)
+        events.push(
+          rows.length === 0
+            ? 'drop a column of an empty table'
+            : c.generated
+              ? 'drop a generated column of a table with rows'
+              : held
+                ? 'drop a column with values'
+                : 'drop a column whose values are all NULL',
+        )
+        dataLoss.push([name, c.name])
+        if (held && plan.op === 'push') refusals.add('refused: data loss')
         continue
       }
       // A change of storage affinity: refused without a rebuild-data plan
@@ -228,50 +410,186 @@ export const model = (plan: Plan): Expected => {
       }
       if (c.type !== next.type) events.push(affinity(c.type) === 'TEXT' ? 'respell a TEXT type' : 'change a type within its affinity')
       if (c.notNull !== next.notNull) events.push(next.notNull ? 'set NOT NULL' : 'drop NOT NULL')
-      if (c.default !== next.default) events.push('change a default')
-      // Added rule (SQL): a NOT NULL column cannot take a NULL that a row holds.
-      if (next.notNull && rows.some((r) => r[c.name] === null)) {
-        events.push('set NOT NULL over a NULL')
-        violates = true
-      }
+      if (!sameDefault(c, next)) events.push(isNow(next) ? 'set a non-constant default' : 'change a default')
+      if (c.unique !== next.unique) events.push(next.unique ? 'add a unique constraint' : 'drop a unique constraint')
+      if (c.index !== next.index) events.push(next.index ? 'add an index' : 'drop an index')
+      if (c.generated !== next.generated)
+        events.push(!c.generated ? 'make a column generated' : !next.generated ? 'make a generated column plain' : 'switch stored and virtual')
     }
     for (const c of after.columns) {
-      if (t.columns.some((x) => x.name === c.name)) continue
-      // Added rule (SQL): a new NOT NULL column with no default has no value for an existing row.
-      const valueless = c.notNull && c.default === null
+      if (t.columns.some((x) => columnTo(name, x.name) === c.name)) continue
+      if (rows.length === 0) {
+        events.push(c.notNull && c.default === null ? 'add a NOT NULL column to an empty table' : 'add a column to an empty table')
+        continue
+      }
       events.push(
-        !c.notNull
-          ? 'add a nullable column'
-          : !valueless
-            ? 'add a NOT NULL column with a default'
-            : rows.length > 0
-              ? 'add a NOT NULL column without a default to rows'
-              : 'add a NOT NULL column to an empty table',
+        c.generated
+          ? `add a ${c.generated} generated column to rows`
+          : isNow(c)
+            ? 'add a column with a non-constant default to rows'
+            : c.unique
+              ? 'add a unique column to rows'
+              : !c.notNull
+                ? 'add a nullable column'
+                : c.default !== null
+                  ? 'add a NOT NULL column with a default'
+                  : 'add a NOT NULL column without a default to rows',
       )
-      if (valueless && rows.length > 0) violates = true
+    }
+    if (t.link) {
+      const was = t.fk
+      const is = after.fk
+      if (!was && is) events.push('add a foreign key')
+      if (was && !is) events.push('drop a foreign key')
+      if (was && is && was.onDelete !== is.onDelete) events.push('change ON DELETE')
     }
   }
-  for (const t of plan.cur.tables) if (!find(plan.prev, t.name)) events.push('add a table')
+  for (const t of plan.cur.tables) if (!find(plan.prev, tableFrom(t.name))) events.push('add a table')
 
-  // Two documented refusals may both apply; the contract does not order them,
-  // so either is allowed. A NOT NULL violation fails the statement, and the
-  // transaction is rolled back (push's docs, "Errors").
-  const allowed: ReadonlyArray<Result> =
-    refusals.size > 0 ? [...refusals] : violates ? ['error'] : ['ok']
-  if (allowed[0] === 'ok' && events.length === 0) events.push('no change')
-  if (allowed[0] !== 'ok') return { allowed, rows: plan.rows, events: [...events, `fails: ${allowed.join(' or ')}`] }
-
-  // Success: every table of `cur`; the rows of a table that stays keep their
-  // ids and the values of the columns that stay; a new column takes its
-  // default, or NULL; a new table is empty.
-  const rows: Partial<Record<TableName, ReadonlyArray<Row>>> = {}
+  // The rows `cur` holds: a table that stays keeps its rows and ids; a
+  // column that stays (or is renamed) keeps its values; a generated column
+  // holds its expression's value; a new column, or one that stops being
+  // generated, starts as a new column does, with its default or NULL; a new
+  // table is empty.
+  const rows: Record<string, ReadonlyArray<Row>> = {}
   for (const t of plan.cur.tables) {
-    rows[t.name] = (plan.rows[t.name] ?? []).map((r) => {
+    const from = find(plan.prev, tableFrom(t.name))
+    rows[t.name] = (from ? (plan.rows[from.name] ?? []) : []).map((r) => {
       const row: Record<string, Value> = { id: r.id }
-      if (t.fk) row.a_id = r.a_id
-      for (const c of t.columns) row[c.name] = c.name in r ? r[c.name] : c.default
+      if (t.link) row.a_id = r.a_id
+      for (const c of t.columns) {
+        if (c.generated) {
+          row[c.name] = generatedValue(c, r.id as number)
+          continue
+        }
+        const old = from?.columns.find((x) => x.name === columnFrom(t.name, c.name))
+        row[c.name] = old && !old.generated ? r[old.name] : defaultValue(c)
+      }
       return row
     })
   }
-  return { allowed, rows, events }
+  // Added rules (SQL): a NOT NULL column holds no NULL; a unique column holds
+  // no value twice (NULLs are distinct); a foreign key that `cur` adds points
+  // at a row for every row (the check of rebuilt foreign keys that push and
+  // migrate run before COMMIT). Breaking one fails the change, and the
+  // transaction is rolled back.
+  for (const t of plan.cur.tables) {
+    const from = find(plan.prev, tableFrom(t.name))
+    const rs = rows[t.name]
+    for (const c of t.columns) {
+      if (c.notNull && rs.some((r) => r[c.name] === null)) {
+        const old = from?.columns.find((x) => x.name === columnFrom(t.name, c.name))
+        events.push(old && !old.generated ? 'set NOT NULL over a NULL' : 'add a NOT NULL column without a default to rows')
+        violates = true
+      }
+      const vs = rs.map((r) => r[c.name]).filter((v) => v !== null)
+      if (c.unique && new Set(vs).size < vs.length) {
+        events.push('add a unique constraint over duplicates')
+        violates = true
+      }
+    }
+    if (t.fk && !from?.fk) {
+      const target = rows[t.fk.table] ?? []
+      if (rs.some((r) => !target.some((p) => p.id === r.a_id))) {
+        events.push('add a foreign key over a row that points nowhere')
+        violates = true
+      }
+    }
+  }
+
+  // Two documented refusals may both apply; the contract does not order them,
+  // so either is allowed. A refusal stops the change before any statement
+  // runs, so it wins over a constraint.
+  const allowed: ReadonlyArray<Result> = refusals.size > 0 ? [...refusals] : violates ? ['error'] : ['ok']
+  if (allowed[0] === 'ok' && !events.some((v) => v !== 'apply with foreign keys off')) events.push('no change')
+  const sortedLoss = [...dataLoss].sort((x, y) => JSON.stringify(x).localeCompare(JSON.stringify(y)))
+  if (allowed[0] !== 'ok') return { allowed, rows: before, dataLoss: sortedLoss, events: [...events, `fails: ${allowed.join(' or ')}`] }
+  return { allowed, rows, dataLoss: sortedLoss, events }
 }
+
+/** A timestamp as `CURRENT_TIMESTAMP` gives it (UTC, `YYYY-MM-DD HH:MM:SS`). */
+const TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/
+
+/**
+ * The rows with each timestamp taken between `from` and `to` (milliseconds)
+ * written `NOW`: the model cannot know the time of the change, only that it
+ * falls within the request. A timestamp outside the window stays, and fails
+ * the comparison.
+ */
+export const normalizeNow = (v: unknown, from: number, to: number): unknown => {
+  if (typeof v === 'string') {
+    const m = TIMESTAMP.exec(v)
+    if (!m) return v
+    const t = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6])
+    return t >= Math.floor(from / 1000) * 1000 && t <= to ? NOW : v
+  }
+  if (Array.isArray(v)) return v.map((x: unknown) => normalizeNow(x, from, to))
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, normalizeNow(x, from, to)]))
+  return v
+}
+
+// --- the structure of a schema ---
+
+/**
+ * What a schema says about each table, apart from how SQLite spells a
+ * declaration: its columns with NOT NULL (but `id`'s) and how each is
+ * generated; its unique constraints and indexes, an index by its name; and
+ * its foreign keys. The model gives it for a plan's schema, and the oracles
+ * read it from the catalog, so that a schema is not checked only against
+ * another one that the same code made.
+ */
+export interface Structure {
+  readonly [table: string]: {
+    readonly columns: Readonly<Record<string, { readonly notNull: boolean | null; readonly generated: Generation | null }>>
+    readonly indexes: ReadonlyArray<string>
+    readonly fks: ReadonlyArray<string>
+  }
+}
+
+const sortedJson = (xs: ReadonlyArray<unknown>) => xs.map((x) => JSON.stringify(x)).sort()
+
+export const structureOf = (s: Schema): Structure =>
+  Object.fromEntries(
+    s.tables.map((t) => {
+      const columns: Record<string, { notNull: boolean | null; generated: Generation | null }> = { id: { notNull: null, generated: null } }
+      if (t.link) columns.a_id = { notNull: true, generated: null }
+      for (const c of t.columns) columns[c.name] = { notNull: c.notNull, generated: c.generated }
+      const indexes = t.columns.flatMap((c) => [
+        ...(c.unique ? [{ name: null, unique: true, columns: [c.name] }] : []),
+        ...(c.index ? [{ name: `${t.name}_${c.name}_idx`, unique: false, columns: [c.name] }] : []),
+      ])
+      const fks = t.fk ? [{ table: t.fk.table, from: 'a_id', to: 'id', onDelete: t.fk.onDelete.toUpperCase() }] : []
+      return [t.name, { columns, indexes: sortedJson(indexes), fks: sortedJson(fks) }]
+    }),
+  )
+
+/** The structure of a catalog the harness read (see `Structure`), or the catalog itself when it is not one. */
+export const catalogStructure = (
+  c:
+    | Readonly<
+        Record<
+          string,
+          {
+            columns: Readonly<Record<string, { notNull: boolean; generated: Generation | null }>>
+            indexes: ReadonlyArray<{ name: string | null; unique: boolean; columns: ReadonlyArray<string> }>
+            fks: ReadonlyArray<{ table: string; from: string; to: string | null; onDelete: string }>
+          }
+        >
+      >
+    | string
+    | undefined,
+): Structure | string | undefined =>
+  typeof c !== 'object'
+    ? c
+    : Object.fromEntries(
+        Object.entries(c).map(([name, t]) => [
+          name,
+          {
+            columns: Object.fromEntries(
+              Object.entries(t.columns).map(([n, col]) => [n, { notNull: n === 'id' ? null : col.notNull, generated: col.generated }]),
+            ),
+            indexes: sortedJson(t.indexes.map((i) => ({ name: i.name, unique: i.unique, columns: i.columns }))),
+            fks: sortedJson(t.fks.map((f) => ({ table: f.table, from: f.from, to: f.to, onDelete: f.onDelete }))),
+          },
+        ]),
+      )

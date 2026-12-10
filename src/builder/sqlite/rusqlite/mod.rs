@@ -567,6 +567,10 @@ impl<Schema> common::Drizzle<Connection, Schema> {
         self.migrate_inner(migrations, tracking, true)
     }
 
+    #[cfg_attr(
+        feature = "schemata",
+        schemata_macro::mutate("drizzle::rusqlite::Drizzle::migrate_inner")
+    )]
     fn migrate_inner(
         &self,
         migrations: &[drizzle_migrations::Migration],
@@ -666,6 +670,10 @@ fn load_applied_migration_names(
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("drizzle::rusqlite::set_sqlite_foreign_keys")
+)]
 fn set_sqlite_foreign_keys(
     conn: &rusqlite::Connection,
     enabled: bool,
@@ -688,6 +696,10 @@ fn set_sqlite_foreign_keys(
     Ok(())
 }
 
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("drizzle::rusqlite::verify_sqlite_foreign_keys")
+)]
 fn verify_sqlite_foreign_keys(conn: &rusqlite::Connection) -> drizzle_core::error::Result<()> {
     let mut statement = conn.prepare("PRAGMA foreign_key_check")?;
     let mut rows = statement.query([])?;

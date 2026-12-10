@@ -1255,6 +1255,10 @@ pub(crate) fn mysql_diff_options(
     })
 }
 
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("migrations::apply_sqlite_rename_hints")
+)]
 pub(crate) fn apply_sqlite_rename_hints(
     prev: &mut SQLiteDDL,
     cur: &SQLiteDDL,
@@ -1842,6 +1846,10 @@ fn postgres_constraint_columns(
     }
 }
 
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("migrations::apply_sqlite_table_rename")
+)]
 fn apply_sqlite_table_rename(ddl: &mut SQLiteDDL, from: &str, to: &str) {
     let to = to.to_string();
 
@@ -1909,6 +1917,10 @@ fn apply_sqlite_table_rename(ddl: &mut SQLiteDDL, from: &str, to: &str) {
     }
 }
 
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("migrations::apply_sqlite_column_rename")
+)]
 fn apply_sqlite_column_rename(ddl: &mut SQLiteDDL, table: &str, from: &str, to: &str) {
     let to = to.to_string();
 

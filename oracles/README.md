@@ -1,16 +1,20 @@
 # Oracles for `push`
 
 Oracles ([`@tanstack/oracles`](https://www.npmjs.com/package/@tanstack/oracles))
-for what `Drizzle::push` leaves in a SQLite database that already holds a
-schema and rows. The laws are in
-[`src/push.oracle.test.ts`](src/push.oracle.test.ts); the model and the history
-grammar in [`src/pushModel.ts`](src/pushModel.ts).
+for what `Drizzle::push`, and a generated migration applied with
+`Drizzle::migrate`, leave in a SQLite database that already holds a schema and
+rows. The laws are in [`src/push.oracle.test.ts`](src/push.oracle.test.ts) and
+[`src/migrate.oracle.test.ts`](src/migrate.oracle.test.ts); the model and the
+history grammar in [`src/pushModel.ts`](src/pushModel.ts), the histories they
+share in [`src/histories.ts`](src/histories.ts). Results:
+[RESULTS.md](RESULTS.md).
 
 The laws and the model are TypeScript; the code they judge is drizzle itself.
 [`harness/`](harness/src/main.rs) is a Rust program that runs one history per
-request (one JSON line in, one out): it pushes `prev` to a new database,
-inserts rows, pushes `cur` twice, and reads the schema and rows back with
-SQLite's own catalog.
+request (one JSON line in, one out): it makes `prev` in a new database (by
+push, or by the migration `diff` generates), inserts rows, applies `cur` (by
+push, or by the migration `diff_with` generates from `prev`) twice, and reads
+the schema and rows back with SQLite's own catalog.
 
 ## Running
 
@@ -20,8 +24,10 @@ pnpm harness   # cargo build of harness/
 pnpm test
 ```
 
-- `pnpm exec tsx scripts/measure.ts <count> [seed]`: the share of generated
-  histories that break a law, by the kind of break.
+- `pnpm exec tsx scripts/measure.ts <count> [seed] [push|migrate]`: the share
+  of generated histories that break a law, by the kind of break.
+- `probes/run.sh probes/rename-drop.jsonl`: the probe of the bug in
+  RESULTS.md.
 - `pnpm exec tsx scripts/schemata-gaps.ts [--jobs 4]`: the gap check for the
   Rust code. It builds the harness with the `schemata` feature of `drizzle`
   (and of `drizzle-migrations`), which compiles every mutant of the SQLite push

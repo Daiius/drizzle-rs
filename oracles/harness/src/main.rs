@@ -1,16 +1,20 @@
 //! Runs `push` histories for the oracles in `oracles/src`.
 //!
 //! Reads one JSON request per line on stdin and answers one JSON line on
-//! stdout. A request gives two schemas (`prev`, `cur`) over the tables `a` and
-//! `b`, and the rows to insert after pushing `prev`. The harness pushes `prev`
+//! stdout. A request gives two schemas (`prev`, `cur`), the rows to insert
+//! after `prev`, the rename answers, and whether drizzle's connection enforces
+//! foreign keys before the change. For `op: "push"`, the harness pushes `prev`
 //! to a new SQLite database, inserts the rows, pushes `cur`, pushes `cur`
-//! again, and answers with what it saw. It also pushes `prev` and `cur` each to
-//! a database of its own, so that the oracles can compare the result with a
+//! again, and answers with what it saw. For `op: "migrate"`, it does the same
+//! through migration files: the migration that `diff` generates from nothing
+//! to `prev`, then the one `diff_with` generates from `prev` to `cur`, each
+//! applied with `migrate`. It also makes `prev` and `cur` each in a database
+//! of its own the same way, so that the oracles can compare the result with a
 //! database created from scratch. The harness decides nothing: the oracles
 //! compare.
 //!
 //! The schema and rows are read with SQLite's own catalog (`sqlite_master`,
-//! `PRAGMA table_info`, `PRAGMA foreign_key_list`), not with drizzle's
+//! `PRAGMA table_xinfo`, `foreign_key_list`, `index_list`), not with drizzle's
 //! introspection, so that the observation does not depend on the code under
 //! test.
 //!
@@ -26,11 +30,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use drizzle_migrations::schema::Snapshot;
 use drizzle_migrations::sqlite::ddl::{
-    ColumnDef, ForeignKeyDef, PrimaryKeyDef, ReferentialAction, TableDef,
+    ColumnDef, ForeignKeyDef, IndexColumnDef, IndexDef, PrimaryKeyDef, ReferentialAction, TableDef,
+    UniqueConstraintDef,
 };
 use drizzle_migrations::sqlite::{SQLiteDDL, SQLiteSnapshot};
+use drizzle_migrations::{CreateHint, DiffOptions, Migration, RenameHints, RenameKind, Tracking};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+
+/// The expression of every generated column.
+const GENERATED: &str = "(id * 2)";
 
 #[derive(Deserialize)]
 struct Column {
@@ -39,16 +48,36 @@ struct Column {
     ty: String,
     #[serde(rename = "notNull")]
     not_null: bool,
-    /// A number or a string; rendered as an SQL literal.
+    /// A number or a string, rendered as an SQL literal, or `{"sql": ".."}`,
+    /// an expression such as `CURRENT_TIMESTAMP`.
     default: Option<Value>,
+    #[serde(default)]
+    unique: bool,
+    #[serde(default)]
+    index: bool,
+    /// `stored` or `virtual`: `GENERATED ALWAYS AS (id * 2)`.
+    #[serde(default)]
+    generated: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Fk {
+    /// The table `a_id` points at.
+    table: String,
+    /// `cascade` or `no action`.
+    #[serde(rename = "onDelete")]
+    on_delete: String,
 }
 
 #[derive(Deserialize)]
 struct Table {
     name: String,
     columns: Vec<Column>,
-    /// `b` only: `a_id INTEGER NOT NULL REFERENCES a(id) ON DELETE CASCADE`.
-    fk: bool,
+    /// The table has `a_id INTEGER NOT NULL`.
+    #[serde(default)]
+    link: bool,
+    /// `a_id` is a foreign key to `<table>(id)`.
+    fk: Option<Fk>,
 }
 
 #[derive(Deserialize)]
@@ -56,22 +85,59 @@ struct Schema {
     tables: Vec<Table>,
 }
 
+/// The rename answers: tables `[from, to]`, columns `[table, from, to]`
+/// with the table's new name, as `RenameHints::rename_column` takes it.
+#[derive(Deserialize, Default)]
+struct Renames {
+    #[serde(default)]
+    tables: Vec<(String, String)>,
+    #[serde(default)]
+    columns: Vec<(String, String, String)>,
+}
+
+fn yes() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 struct Request {
+    /// `push` (the default) or `migrate`.
+    #[serde(default)]
+    op: Option<String>,
     prev: Schema,
     /// Rows by table name, each an object from column name to value.
     rows: Map<String, Value>,
     cur: Schema,
+    #[serde(default)]
+    renames: Renames,
+    /// Whether drizzle's connection enforces foreign keys when `cur` is
+    /// applied.
+    #[serde(rename = "fkOn", default = "yes")]
+    fk_on: bool,
+}
+
+fn leak(s: &str) -> &'static str {
+    Box::leak(s.to_owned().into_boxed_str())
+}
+
+fn leak_cols(names: &[&str]) -> &'static [Cow<'static, str>] {
+    Box::leak(
+        names
+            .iter()
+            .map(|n| Cow::Borrowed(leak(n)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    )
 }
 
 /// The drizzle schema for a request's schema, built the way `#[SQLiteTable]`
 /// builds it (upper-case types, the primary key as its own `<table>_pk`
-/// entity, the foreign key named `fk_<table>_<column>_<target>_<column>_fk`),
-/// so that it is the schema a user of the macros pushes. The DDL types take
-/// `&'static` names, so the names are leaked; a request is small and the
-/// harness short.
+/// entity, a unique column as a `<table>_<column>_unique` constraint, the
+/// foreign key named `fk_<table>_<column>_<target>_<column>_fk`), so that it
+/// is the schema a user of the macros pushes; an index is `<table>_<column>_idx`.
+/// The DDL types take `&'static` names, so the names are leaked; a request is
+/// small and the harness short.
 fn ddl(schema: &Schema) -> SQLiteDDL {
-    let leak = |s: &str| -> &'static str { Box::leak(s.to_owned().into_boxed_str()) };
     static FK_COLS: [Cow<'static, str>; 1] = [Cow::Borrowed("a_id")];
     static FK_REFS: [Cow<'static, str>; 1] = [Cow::Borrowed("id")];
     static PK_COLS: [Cow<'static, str>; 1] = [Cow::Borrowed("id")];
@@ -84,29 +150,57 @@ fn ddl(schema: &Schema) -> SQLiteDDL {
                 .not_null()
                 .into_column(),
         );
-        if t.fk {
+        if t.link {
             d.columns.push(
                 ColumnDef::new(name, "a_id", "INTEGER")
                     .not_null()
                     .into_column(),
             );
+        }
+        if let Some(fk) = &t.fk {
+            let action = match fk.on_delete.as_str() {
+                "cascade" => ReferentialAction::Cascade,
+                _ => ReferentialAction::NoAction,
+            };
             d.fks.push(
-                ForeignKeyDef::new(name, leak(&format!("fk_{name}_a_id_a_id_fk")))
+                ForeignKeyDef::new(name, leak(&format!("fk_{name}_a_id_{}_id_fk", fk.table)))
                     .columns(&FK_COLS)
-                    .references("a", &FK_REFS)
-                    .on_delete(ReferentialAction::Cascade)
+                    .references(leak(&fk.table), &FK_REFS)
+                    .on_delete(action)
                     .into_foreign_key(),
             );
         }
         for c in &t.columns {
-            let mut col = ColumnDef::new(name, leak(&c.name), leak(&c.ty.to_uppercase()));
+            let cname = leak(&c.name);
+            let mut col = ColumnDef::new(name, cname, leak(&c.ty.to_uppercase()));
             if c.not_null {
                 col = col.not_null();
             }
             if let Some(v) = &c.default {
                 col = col.default_value(leak(&literal(v)));
             }
+            match c.generated.as_deref() {
+                Some("stored") => col = col.generated_stored(GENERATED),
+                Some("virtual") => col = col.generated_virtual(GENERATED),
+                _ => {}
+            }
             d.columns.push(col.into_column());
+            if c.unique {
+                d.uniques.push(
+                    UniqueConstraintDef::new(name, leak(&format!("{name}_{cname}_unique")))
+                        .columns(leak_cols(&[cname]))
+                        .into_unique_constraint(),
+                );
+            }
+            if c.index {
+                let cols: &'static [IndexColumnDef] =
+                    Box::leak(vec![IndexColumnDef::new(cname)].into_boxed_slice());
+                d.indexes.push(
+                    IndexDef::new(name, leak(&format!("{name}_{cname}_idx")))
+                        .columns(cols)
+                        .into_index(),
+                );
+            }
         }
         d.pks.push(
             PrimaryKeyDef::new(name, leak(&format!("{name}_pk")))
@@ -121,6 +215,11 @@ fn literal(v: &Value) -> String {
     match v {
         Value::Null => "NULL".into(),
         Value::String(s) => format!("'{}'", s.replace('\'', "''")),
+        Value::Object(o) => o
+            .get("sql")
+            .and_then(Value::as_str)
+            .unwrap_or("NULL")
+            .to_owned(),
         other => other.to_string(),
     }
 }
@@ -141,12 +240,18 @@ impl drizzle_migrations::Schema for Dyn {
     }
 }
 
+fn snapshot(schema: &Schema) -> Snapshot {
+    use drizzle_migrations::Schema as _;
+    Dyn(ddl(schema)).to_snapshot()
+}
+
 type Db = drizzle::sqlite::rusqlite::Drizzle<()>;
 
 static FILES: AtomicU64 = AtomicU64::new(0);
 
 /// A new database file, opened twice: once for drizzle, once for the harness's
-/// own reads and inserts. Removed when dropped.
+/// own reads and inserts (with foreign keys off, so that rows can point
+/// nowhere when the schema allows it). Removed when dropped.
 struct Fresh {
     db: Db,
     conn: rusqlite::Connection,
@@ -161,7 +266,28 @@ impl Fresh {
         let _ = std::fs::remove_file(&path);
         let (db, ()) = Db::new(rusqlite::Connection::open(&path).unwrap());
         let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
         Fresh { db, conn, path }
+    }
+
+    /// Whether drizzle's connection enforces foreign keys.
+    fn fk(&self) -> bool {
+        self.db
+            .conn()
+            .query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+            != 0
+    }
+
+    fn set_fk(&self, on: bool) {
+        self.db
+            .conn()
+            .execute_batch(if on {
+                "PRAGMA foreign_keys=ON"
+            } else {
+                "PRAGMA foreign_keys=OFF"
+            })
+            .unwrap();
     }
 }
 
@@ -171,56 +297,77 @@ impl Drop for Fresh {
     }
 }
 
-/// The kind of a push's result. drizzle's errors carry no kind, so the
-/// documented refusals are told apart by their message.
-fn outcome(r: std::thread::Result<drizzle::Result<()>>) -> String {
-    match r {
-        Ok(Ok(())) => "ok".into(),
-        Ok(Err(e)) => {
-            let m = e.to_string();
-            if m.contains("push would drop data") {
-                "refused: data loss".into()
-            } else if m.contains("change storage affinity") {
-                "refused: affinity".into()
-            } else {
-                format!("error: {m}")
-            }
-        }
-        Err(p) => {
-            let m = p
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
-                .unwrap_or_default();
-            format!("panic: {m}")
-        }
+fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<String>()
+        .cloned()
+        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+/// The kind of an error. drizzle's errors carry no kind, so the documented
+/// refusals are told apart by their message.
+fn error_kind(m: String) -> String {
+    if m.contains("push would drop data") {
+        "refused: data loss".into()
+    } else if m.contains("change storage affinity") {
+        "refused: affinity".into()
+    } else {
+        format!("error: {m}")
     }
 }
 
+fn outcome<T>(r: std::thread::Result<drizzle::Result<T>>) -> String {
+    match r {
+        Ok(Ok(_)) => "ok".into(),
+        Ok(Err(e)) => error_kind(e.to_string()),
+        Err(p) => format!("panic: {}", panic_message(&*p)),
+    }
+}
+
+fn caught<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+}
+
 fn push(db: &Db, schema: &Schema) -> String {
-    push_with(db, schema, &drizzle_migrations::RenameHints::new())
+    push_with(db, schema, &RenameHints::new())
 }
 
-fn push_with(db: &Db, schema: &Schema, hints: &drizzle_migrations::RenameHints) -> String {
+fn push_with(db: &Db, schema: &Schema, hints: &RenameHints) -> String {
     let d = Dyn(ddl(schema));
-    outcome(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-        || db.push_with(&d, hints),
-    )))
+    outcome(caught(|| db.push_with(&d, hints)))
 }
 
-/// The answers to push's rename questions for `prev` to `cur`: every table and
-/// column that `cur` adds is created, never renamed (renames are outside the
-/// oracles). Without them, a push that drops one table and adds another fails
-/// asking which it is.
-fn created_hints(prev: &Schema, cur: &Schema) -> drizzle_migrations::RenameHints {
-    use drizzle_migrations::{CreateHint, RenameKind};
-    let mut hints = drizzle_migrations::RenameHints::new();
+/// The answers to the rename questions for `prev` to `cur`: the renames the
+/// request gives, and every other table and column that `cur` adds is
+/// created. Without them, a change that drops one table and adds another
+/// fails, asking which it is.
+fn hints(prev: &Schema, cur: &Schema, renames: &Renames) -> RenameHints {
+    let mut hints = RenameHints::new();
+    for (from, to) in &renames.tables {
+        hints = hints.rename_table(from, to);
+    }
+    for (table, from, to) in &renames.columns {
+        hints = hints.rename_column(table, from, to);
+    }
+    let was = |name: &str| {
+        renames
+            .tables
+            .iter()
+            .find(|(_, to)| to == name)
+            .map_or(name, |(from, _)| from.as_str())
+            .to_owned()
+    };
     for t in &cur.tables {
-        match prev.tables.iter().find(|p| p.name == t.name) {
+        let old = was(&t.name);
+        match prev.tables.iter().find(|p| p.name == old) {
             None => hints = hints.create(CreateHint::new(RenameKind::Table, &t.name)),
             Some(p) => {
                 for c in &t.columns {
-                    if !p.columns.iter().any(|x| x.name == c.name) {
+                    let renamed = renames
+                        .columns
+                        .iter()
+                        .any(|(table, _, to)| *table == t.name && *to == c.name);
+                    if !renamed && !p.columns.iter().any(|x| x.name == c.name) {
                         hints = hints
                             .create(CreateHint::new(RenameKind::Column, &c.name).on_table(&t.name));
                     }
@@ -231,21 +378,28 @@ fn created_hints(prev: &Schema, cur: &Schema) -> drizzle_migrations::RenameHints
     hints
 }
 
+fn user_tables(conn: &rusqlite::Connection) -> Vec<String> {
+    conn.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+         AND name NOT LIKE '__drizzle%' ORDER BY name",
+    )
+    .unwrap()
+    .query_map([], |r| r.get(0))
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
 /// The user tables, as SQLite's catalog gives them: columns by name with their
-/// declared type, NOT NULL, default and primary key, and the foreign keys.
+/// declared type, NOT NULL, default, primary key and generation; the foreign
+/// keys; and the indexes but the primary key's, with their columns (the name
+/// only of an index made by `CREATE INDEX`: SQLite names the others).
 fn schema_of(conn: &rusqlite::Connection) -> Value {
     let mut out = Map::new();
-    let names: Vec<String> = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    for t in names {
+    for t in user_tables(conn) {
         let mut cols = Map::new();
         let mut st = conn
-            .prepare(&format!("PRAGMA table_info(\"{t}\")"))
+            .prepare(&format!("PRAGMA table_xinfo(\"{t}\")"))
             .unwrap();
         let rows = st
             .query_map([], |r| {
@@ -256,6 +410,11 @@ fn schema_of(conn: &rusqlite::Connection) -> Value {
                         "notNull": r.get::<_, i64>(3)? != 0,
                         "default": r.get::<_, Option<String>>(4)?,
                         "pk": r.get::<_, i64>(5)? != 0,
+                        "generated": match r.get::<_, i64>(6)? {
+                            2 => json!("virtual"),
+                            3 => json!("stored"),
+                            _ => Value::Null,
+                        },
                     }),
                 ))
             })
@@ -279,23 +438,47 @@ fn schema_of(conn: &rusqlite::Connection) -> Value {
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        out.insert(t, json!({ "columns": cols, "fks": fks }));
+        let mut st = conn
+            .prepare(&format!("PRAGMA index_list(\"{t}\")"))
+            .unwrap();
+        let list: Vec<(String, bool, String)> = st
+            .query_map([], |r| Ok((r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let mut indexes: Vec<Value> = list
+            .into_iter()
+            .filter(|(_, _, origin)| origin != "pk")
+            .map(|(name, unique, origin)| {
+                let columns: Vec<String> = conn
+                    .prepare(&format!("PRAGMA index_info(\"{name}\")"))
+                    .unwrap()
+                    .query_map([], |r| r.get(2))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                json!({
+                    "name": if origin == "c" { json!(name) } else { Value::Null },
+                    "unique": unique,
+                    "origin": origin,
+                    "columns": columns,
+                })
+            })
+            .collect();
+        indexes.sort_by_key(Value::to_string);
+        out.insert(
+            t,
+            json!({ "columns": cols, "fks": fks, "indexes": indexes }),
+        );
     }
     Value::Object(out)
 }
 
 /// Every row of every user table, ordered by id, as objects from column name
-/// to value.
+/// to value (generated columns included).
 fn rows_of(conn: &rusqlite::Connection) -> Value {
     let mut out = Map::new();
-    let names: Vec<String> = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    for t in names {
+    for t in user_tables(conn) {
         let mut st = conn
             .prepare(&format!("SELECT * FROM \"{t}\" ORDER BY id"))
             .unwrap();
@@ -323,6 +506,31 @@ fn rows_of(conn: &rusqlite::Connection) -> Value {
         out.insert(t, Value::Array(rows));
     }
     Value::Object(out)
+}
+
+/// The tracking table's rows: each migration's name and whether it finished.
+fn tracking_of(conn: &rusqlite::Connection) -> Value {
+    let exists: bool = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name = '__drizzle_migrations'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+        != 0;
+    if !exists {
+        return json!([]);
+    }
+    let rows: Vec<Value> = conn
+        .prepare("SELECT name, applied_at IS NOT NULL FROM __drizzle_migrations ORDER BY id")
+        .unwrap()
+        .query_map([], |r| {
+            Ok(json!({ "name": r.get::<_, Option<String>>(0)?, "applied": r.get::<_, bool>(1)? }))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    Value::Array(rows)
 }
 
 fn schema_version(conn: &rusqlite::Connection) -> i64 {
@@ -365,7 +573,10 @@ fn run(req: &Request) -> Value {
     if let Err(e) = insert(&f.conn, &req.rows) {
         return json!({ "setup": e });
     }
-    let result = push_with(&f.db, &req.cur, &created_hints(&req.prev, &req.cur));
+    f.set_fk(req.fk_on);
+    let fk_before = f.fk();
+    let result = push_with(&f.db, &req.cur, &hints(&req.prev, &req.cur, &req.renames));
+    let fk_after = f.fk();
     let schema = schema_of(&f.conn);
     let rows = rows_of(&f.conn);
     let before = schema_version(&f.conn);
@@ -374,11 +585,110 @@ fn run(req: &Request) -> Value {
     json!({
         "setup": "ok",
         "result": result,
+        "fkBefore": fk_before,
+        "fkAfter": fk_after,
         "schema": schema,
         "rows": rows,
         "again": { "result": again, "schemaChanged": changed },
         "createdPrev": created(&req.prev),
         "createdCur": created(&req.cur),
+    })
+}
+
+/// The migration from nothing to `schema`, as `diff` generates it.
+fn first_migration(schema: &Schema) -> Result<Migration, String> {
+    let empty = Snapshot::empty(drizzle_types::Dialect::SQLite);
+    match caught(|| drizzle_migrations::diff(&empty, &snapshot(schema))) {
+        Ok(Ok(plan)) => Ok(Migration::new("0000_prev", &plan.to_sql())),
+        Ok(Err(e)) => Err(format!("diff: {e}")),
+        Err(p) => Err(format!("diff panicked: {}", panic_message(&*p))),
+    }
+}
+
+fn migrate(db: &Db, migrations: &[Migration]) -> (String, Value) {
+    match caught(|| db.migrate(migrations, Tracking::SQLITE)) {
+        Ok(Ok(drizzle_migrations::MigrateOutcome::UpToDate)) => ("ok".into(), json!("up to date")),
+        Ok(Ok(drizzle_migrations::MigrateOutcome::Applied { tags })) => ("ok".into(), json!(tags)),
+        Ok(Err(e)) => (error_kind(e.to_string()), Value::Null),
+        Err(p) => (format!("panic: {}", panic_message(&*p)), Value::Null),
+    }
+}
+
+/// A database created from scratch with the one migration `diff` generates
+/// for `schema`.
+fn migrated(schema: &Schema) -> Value {
+    let f = Fresh::new();
+    match first_migration(schema).map(|m| migrate(&f.db, &[m])) {
+        Ok((r, _)) if r == "ok" => schema_of(&f.conn),
+        Ok((r, _)) => json!(r),
+        Err(e) => json!(e),
+    }
+}
+
+fn run_migrate(req: &Request) -> Value {
+    let f = Fresh::new();
+    let m0 = match first_migration(&req.prev) {
+        Ok(m) => m,
+        Err(e) => return json!({ "setup": e }),
+    };
+    let (setup, _) = migrate(&f.db, std::slice::from_ref(&m0));
+    if setup != "ok" {
+        return json!({ "setup": format!("migrate prev: {setup}") });
+    }
+    if let Err(e) = insert(&f.conn, &req.rows) {
+        return json!({ "setup": e });
+    }
+    f.set_fk(req.fk_on);
+    let options = DiffOptions::new().with_renames(hints(&req.prev, &req.cur, &req.renames));
+    let generated = caught(|| {
+        drizzle_migrations::diff_with(&snapshot(&req.prev), &snapshot(&req.cur), &options)
+    });
+    let fk_before = f.fk();
+    let mut sql = Value::Null;
+    let (result, applied, data_loss, migrations) = match generated {
+        Ok(Ok(plan)) => {
+            sql = json!(plan.statements);
+            let loss: Vec<Value> = plan
+                .data_loss
+                .iter()
+                .map(|l| json!([l.table, l.column]))
+                .collect();
+            let m1 = Migration::new("0001_cur", &plan.to_sql());
+            let ms = vec![m0, m1];
+            let (r, applied) = migrate(&f.db, &ms);
+            (r, applied, json!(loss), Some(ms))
+        }
+        Ok(Err(e)) => (error_kind(e.to_string()), Value::Null, Value::Null, None),
+        Err(p) => (
+            format!("panic: {}", panic_message(&*p)),
+            Value::Null,
+            Value::Null,
+            None,
+        ),
+    };
+    let fk_after = f.fk();
+    let schema = schema_of(&f.conn);
+    let rows = rows_of(&f.conn);
+    let tracking = tracking_of(&f.conn);
+    let again = migrations.map(|ms| {
+        let before = schema_version(&f.conn);
+        let (r, applied) = migrate(&f.db, &ms);
+        json!({ "result": r, "applied": applied, "schemaChanged": schema_version(&f.conn) != before })
+    });
+    json!({
+        "setup": "ok",
+        "result": result,
+        "applied": applied,
+        "dataLoss": data_loss,
+        "sql": sql,
+        "fkBefore": fk_before,
+        "fkAfter": fk_after,
+        "schema": schema,
+        "rows": rows,
+        "tracking": tracking,
+        "again": again,
+        "createdPrev": migrated(&req.prev),
+        "createdCur": migrated(&req.cur),
     })
 }
 
@@ -427,7 +737,10 @@ fn main() {
         #[cfg(feature = "schemata")]
         schemata::begin_call();
         #[allow(unused_mut)]
-        let mut answer = run(&req);
+        let mut answer = match req.op.as_deref() {
+            Some("migrate") => run_migrate(&req),
+            _ => run(&req),
+        };
         #[cfg(feature = "schemata")]
         {
             schemata::end_call();

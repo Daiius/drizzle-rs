@@ -496,6 +496,10 @@ fn append_add_column_stmts(
     }
 }
 
+#[cfg_attr(
+    feature = "schemata",
+    schemata_macro::mutate("migrations::sqlite::append_index_stmts")
+)]
 fn append_index_stmts(
     statements: &mut Vec<JsonStatement>,
     schema_diff: &SchemaDiff,
