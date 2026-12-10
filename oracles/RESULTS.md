@@ -23,11 +23,11 @@ The failures are two classes of bug, both in `Plan::data_loss` (below): push
 oracles), `pnpm exec tsx scripts/measure.ts 1000 20261211 <push|migrate>` (the
 shares).
 
-**All four bugs below are fixed on `oracles/try`** (2026-12-10). The table
+**All five bugs below are fixed on `oracles/try`** (2026-12-10). The table
 above is the state before the fixes. After them, with views in the grammar,
 seed 20261211 breaks no law: push 0 / 1000, migrate 0 / 1000, and every
 oracle passes its fixed and random seeds (push and migrate 2016 tests, query
-49). Each section keeps what was found and ends with the fix.
+127 after its grammar took in joins, aliases and derived tables). Each section keeps what was found and ends with the fix.
 
 ### Bug 1: a renamed table's dropped column (fixed)
 
@@ -168,6 +168,33 @@ are unknown. drizzle-rs's own tests asserted the text `RETURNING *` for
 `returning(())` (SQLite insert, update, shared delete); they now assert the
 column list.
 
+### Bug 5: an aliased table, or a derived table's fields, read as a name (fixed)
+
+Found when the query oracle's grammar took in select shapes (2026-12-10):
+`items AS it`, inner and left joins to a second table `tags`, `items` joined
+to its alias, a derived table, `UNION ALL`, each through the targets that
+compile for it, and two more targets, a tuple of some columns in another
+order and a `FromRow` struct of some columns.
+
+`select(it).from(it)` rendered `SELECT "items" AS "it" FROM "items" AS "it"`,
+and `select(d.fields()).from(d)` for a derived table `d` rendered `SELECT
+"items" AS "d" FROM (...) AS "d"`: one value, the string `items`. It is bug
+4's `select(items)` again, behind an alias; the fix of bug 4 matched a bare
+table only.
+
+Fix: `table_columns` (`core/src/helpers.rs`) also writes `"table" AS
+"alias"` as `"alias"."column", ...`. drizzle-rs test:
+`select_through_a_table_an_alias_or_a_derived_table`. With the committed
+`core/src/helpers.rs` put back, the query oracle fails on exactly `select
+alias through table` and `select derived through table` (fixed and random
+seeds) and on the generated histories.
+
+Every other new shape and target reads right: joins through `()` read both
+rows (`None` on a left join's unmatched side, with either table first and
+through an alias), `()` from a derived table reads its projection, `UNION
+ALL` reads both operands, and a `FromRow` struct reads by the names its
+fields map to (`AS "count"`).
+
 ### PostgreSQL
 
 `probes/pg` (see its README) runs push cases on PostgreSQL 18, with
@@ -295,6 +322,15 @@ The new code's gaps:
 
 `plan_views` carries no `#[mutate]`; its fix is checked by the oracles'
 view histories and the unit test, not by mutants.
+
+After the query oracle took in the select shapes: 385 mutants, 243 killed,
+47 gaps, 16 not infected, 79 not reached. The 7 more killed are 5 of
+`core::sql::write_select_columns` (the expansion of `SELECT` over joins and
+aliases: 2 not reached, 1 not infected and 2 gaps before; all of the
+function's mutants are now killed) and the 2 of `sqlite::helpers::returning`
+above (the partial tuple). What remains of the expansion is
+`core::sql::ends_select_head`: 4 not reached (PostgreSQL's `SELECT DISTINCT
+ON (...)`, which the SQLite oracle cannot reach) and 2 gaps.
 
 ## Against drizzle-rs's own tests
 
