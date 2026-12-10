@@ -23,11 +23,12 @@ The failures are two classes of bug, both in `Plan::data_loss` (below): push
 oracles), `pnpm exec tsx scripts/measure.ts 1000 20261211 <push|migrate>` (the
 shares).
 
-**All five bugs below are fixed on `oracles/try`** (2026-12-10). The table
+**All six bugs below are fixed on `oracles/try`** (2026-12-10). The table
 above is the state before the fixes. After them, with views in the grammar,
 seed 20261211 breaks no law: push 0 / 1000, migrate 0 / 1000, and every
 oracle passes its fixed and random seeds (push and migrate 2016 tests, query
-127 after its grammar took in joins, aliases and derived tables). Each section keeps what was found and ends with the fix.
+127 after its grammar took in joins, aliases and derived tables, and 136 on
+PostgreSQL). Each section keeps what was found and ends with the fix.
 
 ### Bug 1: a renamed table's dropped column (fixed)
 
@@ -195,6 +196,29 @@ through an alias), `()` from a derived table reads its projection, `UNION
 ALL` reads both operands, and a `FromRow` struct reads by the names its
 fields map to (`AS "count"`).
 
+### Bug 6: bugs 4 and 5 on PostgreSQL (fixed)
+
+The query oracle runs on PostgreSQL too (`src/pgQuery.oracle.test.ts`,
+`harness/src/pg_query.rs`, `postgres-sync`, PostgreSQL 18), with the same
+shapes and targets and one more shape, `SELECT DISTINCT ON (n) .. ORDER BY n,
+id`. It found, before the fix:
+
+- `returning(())` rendered `RETURNING *` and the row is read by position
+  (`row.try_get(idx)`): with the columns in another order in the database,
+  every insert, update and delete through `()` failed (`error deserializing
+  column 0`). Bug 4, on PostgreSQL.
+- `returning(items)` rendered `RETURNING "items"`, a whole-row value, which
+  fails in any column order.
+- `select_distinct_on(n, items)` rendered `SELECT DISTINCT ON (..) "items"`:
+  bug 4's `select(items)`, on the one select helper of PostgreSQL that does
+  not go through `core::helpers::select`.
+
+Fix: the RETURNING of every column is `core::helpers::returning`, which the
+SQLite and PostgreSQL builders both call, and `select_distinct_on` writes a
+table through `core::helpers::table_columns`. drizzle-rs test:
+`every_column_is_named_in_returning_and_distinct_on` (postgres-sync and
+tokio-postgres). Every other shape and target reads right on PostgreSQL.
+
 ### PostgreSQL
 
 `probes/pg` (see its README) runs push cases on PostgreSQL 18, with
@@ -331,6 +355,22 @@ function's mutants are now killed) and the 2 of `sqlite::helpers::returning`
 above (the partial tuple). What remains of the expansion is
 `core::sql::ends_select_head`: 4 not reached (PostgreSQL's `SELECT DISTINCT
 ON (...)`, which the SQLite oracle cannot reach) and 2 gaps.
+
+With the query oracle on PostgreSQL in the gap check (`DRIZZLE_ORACLE_PG_URL`
+set; 382 mutants, `sqlite::helpers::returning` now `core::helpers::returning`):
+241 killed, 50 gaps, 16 not infected, 75 not reached, in 118 s. Of
+`ends_select_head`'s 4 mutants of `DISTINCT ON`, 1 is killed and 3 are
+reached and survive: 2 would need a select head that ends in another
+parenthesis (`SELECT COUNT(..) FROM`), which the grammar does not make, and
+`is_some_and` to `is_none_or` differs only for unbalanced parentheses. Its 2
+other gaps are equivalent: `write_select_columns` checks again that `FROM`
+follows, so dropping the early `return false` changes nothing.
+
+Two faults of the gap check turned up on the way: a function that lost
+`#[mutate]` kept its mutants in the table, counted as not reached on every
+run (its file is now dropped when its key is no longer in the sources), and
+the judging pattern named the properties `drizzle-(push|migrate|query)-`, so
+the PostgreSQL oracle (`drizzle-pg-query-`) ran but judged nothing.
 
 ## Against drizzle-rs's own tests
 

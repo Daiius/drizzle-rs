@@ -20,12 +20,23 @@ the schema and rows back with SQLite's own catalog.
 
 ```sh
 pnpm install
-pnpm harness   # cargo build of harness/
-pnpm test
+pnpm harness   # cargo build of harness/, with the postgres feature
+docker compose up -d postgres   # in the repository root, for the PostgreSQL query oracle
+DRIZZLE_ORACLE_PG_URL=<a postgres:// URI of the database drizzle_oracle> pnpm test
 ```
 
+The compose file's user and password are in `docker-compose.yml`.
+
+`src/pgQuery.oracle.test.ts`, the query oracle on PostgreSQL, needs a
+database of its own (`CREATE DATABASE drizzle_oracle` once); each harness
+process works in a schema `oracle_<pid>` there. Without
+`DRIZZLE_ORACLE_PG_URL` its tests fail with `no PostgreSQL`: they are not
+skipped. The gap check takes it in when the variable is set.
+
 - `pnpm exec tsx scripts/measure.ts <count> [seed] [push|migrate]`: the share
-  of generated histories that break a law, by the kind of break.
+  of generated histories that break a law, by the kind of break;
+  `scripts/measure-query.ts <count> [seed] [sqlite|postgres]` for the query
+  oracle.
 - `probes/run.sh probes/<file>.jsonl`: the probes of the bugs in RESULTS.md
   (`rename-drop`, `unapplied-answer`); `probes/pg` for PostgreSQL.
 - `pnpm exec tsx scripts/schemata-gaps.ts [--jobs 4]`: the gap check for the
