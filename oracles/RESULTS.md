@@ -11,15 +11,15 @@ production code differs from upstream only by `#[cfg_attr(feature =
 |---|---|---|---|
 | push | push converges | **fails** | 20 / 1000 (2.0%) |
 | push | push keeps the data | **fails** (the same histories) | |
-| push | a failed push changes nothing | **fails** | 88 / 1000 (8.8%) |
+| push | a failed push changes nothing | **fails** | 89 / 1000 (8.9%) |
 | push | push restores foreign-key enforcement | passes | 0 / 1000 |
 | migrate | a migration converges | passes | 0 / 1000 |
-| migrate | a migration keeps the data and names what it drops | **fails** | 6 / 1000 (0.6%) |
+| migrate | a migration keeps the data and names what it drops | **fails** | 7 / 1000 (0.7%) |
 | migrate | a failed migration changes nothing | passes | 0 / 1000 |
 | migrate | migrate restores foreign-key enforcement | passes | 0 / 1000 |
 
 The failures are two classes of bug, both in `Plan::data_loss` (below): push
-108 / 1000 (10.8%), migrate 6 / 1000 (0.6%). Rerun: `pnpm test` (the
+109 / 1000 (10.9%), migrate 7 / 1000 (0.7%). Rerun: `pnpm test` (the
 oracles), `pnpm exec tsx scripts/measure.ts 1000 20261211 <push|migrate>` (the
 shares).
 
@@ -70,23 +70,24 @@ not check that the hint matches the snapshots). Then:
 
 - push counts a table that does not exist (`no such table: q`), or refuses a
   drop that does not happen;
-- push lets a table holding rows be dropped without refusing, when the
-  answer renames it onto a table that stays (`a` to `b`): `data_loss` sees no
-  loss, the diff drops `a`. **Rows are lost** where push's docs promise a
-  refusal;
+- push lets a table or column holding values be dropped without refusing,
+  when the answer renames it onto one that stays (table `a` to `b`, column
+  `x` to `y`): `data_loss` sees no loss, the diff drops it. **Values are
+  lost** where push's docs promise a refusal;
 - migrate's `Plan::data_loss` names a table or column that is not dropped
   (`[q]`, `[a, w]`), or leaves out one that is (`a`).
 
-Share: push 30 / 1000 histories (3.0%) break a law with an answer that
-cannot be applied, 8 of them through this bug alone (7 errors, 1 silent drop
-of a table with rows); the other 22 also rename a table and drop one of its
-columns (bug 1). Migrate 6 / 1000 (0.6%). 200 / 1000 histories carry such an
-answer.
+Share: push 31 / 1000 histories (3.1%) break a law with an answer that
+cannot be applied, 9 of them through this bug alone (8 errors, 1 silent
+drop); the other 22 also rename a table and drop one of its columns (bug 1).
+Migrate 7 / 1000 (0.7%). 200 / 1000 histories carry such an answer, of 16
+kinds, one in 16 of them the kind that drops silently.
 
 Constructed histories: "answer a table rename to a table cur lacks", "answer
 a column rename to a column cur lacks", "answer a rename of a table with rows
-to a table prev has, and drop it", and "answer <kind>" for each of the 13
-kinds of `EXTRA_KINDS` (`src/pushModel.ts`).
+to a table prev has, and drop it", "answer a rename of a column with values
+to a column that stays, and drop it", and "answer <kind>" for each kind of
+`EXTRA_KINDS` (`src/pushModel.ts`).
 
 Probe: `probes/run.sh probes/unapplied-answer.jsonl` prints
 
@@ -96,6 +97,42 @@ migrate: {'a': ['x'], 'b': ['x']} -> {'b': ['x']}, renames [['table a -> b']], r
 push: {'a': ['x']} -> {'a': ['x']}, renames [['table a -> q']], rows {'a': [{'id': 1, 'x': 1}]}: error: Rusqlite error: no such table: q, rows after {'a': [{'id': 1, 'x': 1}]}
 migrate: {'a': ['x']} -> {'a': ['x']}, renames [['table a -> q']], rows {'a': [{'id': 1, 'x': 1}]}: ok, rows after {'a': [{'id': 1, 'x': 1}]}, data_loss [['q', None]]
 ```
+
+### PostgreSQL
+
+`probes/pg` (see its README) runs push cases on PostgreSQL 18, with
+`postgres-sync`:
+
+```text
+bug 1: a(x, y) -> c(y), rename_table(a, c), a row with x = 1
+  before: a[id,x,y](1 rows)
+  result: ok
+  after:  a[id,x,y](1 rows), c[id,y](0 rows)
+bug 2: a(x), b(x) -> b(x), rename_table(a, b) (b stays), a row in a
+  before: a[id,x](1 rows), b[id,x](0 rows)
+  result: ok
+  after:  a[id,x](1 rows), b[id,x](0 rows)
+bug 2: a(x, y) -> a(y), rename_column(a, x, y) (y stays), a row with x = 1
+  before: a[id,x,y](1 rows)
+  result: ok
+  after:  a[id,y](1 rows)
+bug 2: a(x) -> a(x), rename_table(a, q) (no q), a row in a
+  before: a[id,x](1 rows)
+  result: error: Postgres error: relation "public.q" does not exist (42P01)
+  after:  a[id,x](1 rows)
+```
+
+- Bug 2 is there: the silent drop of a column with values, and the error
+  for a table that does not exist.
+- Bug 1 cannot happen: PostgreSQL's push narrows the live database to the
+  tables the schema declares (`PostgresSnapshot::prepare_for_push`, "avoids
+  DROP for unmanaged tables"), so it never drops or renames a table.
+- So a `rename_table` answer does nothing on PostgreSQL's push: the rows stay
+  in `a` and an empty `c` is created, while push's docs say a push asks about
+  a renamed table and `push_with` takes the answer. Not a loss of data, but
+  the answer is ignored without a word.
+
+MySQL was not run.
 
 Bugs 1 and 2 share a cause: `data_loss` reads the rename answers on its own
 instead of using the renames the diff applied.

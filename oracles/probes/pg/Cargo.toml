@@ -1,0 +1,11 @@
+[package]
+name = "drizzle-pg-probe"
+version = "0.0.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+drizzle = { path = "../../..", features = ["postgres-sync"] }
+drizzle-migrations = { path = "../../../migrations" }
+postgres = ">=0.19.11, <0.20"

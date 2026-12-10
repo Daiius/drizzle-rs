@@ -103,7 +103,8 @@ export interface History {
  * Rename answers that cannot be applied: a table answer from a table `prev`
  * has to one `cur` lacks, from one `prev` lacks, between two tables `prev`
  * has, from a table to itself, or with a schema; a column answer from a
- * column to one `cur` lacks, from one `prev` lacks, on a table neither has,
+ * column to one `cur` lacks, from a dropped one to one `prev` has, from one
+ * `prev` lacks, on a table neither has,
  * or from a column to itself, or with a schema (also between a dropped and
  * an added one, which the answer would rename without its schema); and the
  * kinds SQLite has nothing for (index,
@@ -117,6 +118,7 @@ export const EXTRA_KINDS = [
   'table in a schema',
   'table in a schema, from a dropped table to an added one',
   'column to a missing column',
+  'column from a dropped column to one prev has',
   'column from a missing column',
   'column of a missing table',
   'column to itself',
@@ -372,6 +374,15 @@ const extraHint = (k: ExtraKind, prev: Schema, cur: Schema): ExtraHint => {
     }
     case 'column to a missing column':
       return { kind: 'column', table: both?.name ?? 'a', from: col, to: 'w' }
+    case 'column from a dropped column to one prev has': {
+      for (const t of cur.tables) {
+        const was = prev.tables.find((x) => x.name === t.name)
+        const dropped = was?.columns.find((c) => !t.columns.some((x) => x.name === c.name))
+        const kept = was?.columns.find((c) => t.columns.some((x) => x.name === c.name))
+        if (dropped && kept) return { kind: 'column', table: t.name, from: dropped.name, to: kept.name }
+      }
+      return { kind: 'column', table: both?.name ?? 'a', from: col, to: col }
+    }
     case 'column from a missing column':
       return { kind: 'column', table: c, from: 'w', to: curCol }
     case 'column of a missing table':

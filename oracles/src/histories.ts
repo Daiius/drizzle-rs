@@ -493,6 +493,16 @@ export const constructed: Array<{ name: string; enters: string[]; build: (h: His
       }),
   },
   {
+    name: 'answer a rename of a column with values to a column that stays, and drop it',
+    enters: ['answer column from a dropped column to one prev has', 'drop a column with values'],
+    build: () =>
+      history({
+        extra: 'column from a dropped column to one prev has',
+        tables: { a: table(true, true, { x: { prev: spec('integer'), cur: 'drop' }, y: { prev: spec('integer'), cur: 'same' } }), b: none },
+        rows: { a: [row(1, { x: 1, y: 2 })], b: [] },
+      }),
+  },
+  {
     name: 'answer an index rename',
     enters: ['answer index'],
     build: () =>
