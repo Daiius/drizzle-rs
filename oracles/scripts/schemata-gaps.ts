@@ -29,7 +29,13 @@ const ROOT = path.resolve(import.meta.dirname, '..')
 const TARGET = path.join(ROOT, 'harness/target/schemata-build')
 const TABLE = path.join(TARGET, 'table')
 const BINARY = path.join(TARGET, 'debug/drizzle-oracle-harness')
-const ORACLES = ['src/push.oracle.test.ts', 'src/migrate.oracle.test.ts', 'src/query.oracle.test.ts']
+/** The query oracle on PostgreSQL joins when DRIZZLE_ORACLE_PG_URL names a database for it. */
+const ORACLES = [
+  'src/push.oracle.test.ts',
+  'src/migrate.oracle.test.ts',
+  'src/query.oracle.test.ts',
+  ...(process.env.DRIZZLE_ORACLE_PG_URL ? ['src/pgQuery.oracle.test.ts'] : []),
+]
 /**
  * The judging tests: every push law's fixed-seed and constructed tests,
  * except those that fail with no mutant active (a failing law judges
@@ -38,7 +44,7 @@ const ORACLES = ['src/push.oracle.test.ts', 'src/migrate.oracle.test.ts', 'src/q
  * run to run, so they can meet a known failure by chance, and a kill that
  * only a random campaign finds does not count anyway.
  */
-const ALL = '^drizzle-(?:push|migrate|query)-(?!.*random seed)'
+const ALL = '^drizzle-(?:push|migrate|query|pg-query)-(?!.*random seed)'
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 let PROPERTIES = ALL
 const RUN_MS = 10 * 60_000
@@ -103,12 +109,21 @@ const tabled = () =>
 const buildHarness = () => {
   const build = spawnSync(
     'cargo',
-    ['build', '-q', '--features', 'schemata', '--manifest-path', 'harness/Cargo.toml', '--target-dir', TARGET],
+    ['build', '-q', '--features', 'schemata,postgres', '--manifest-path', 'harness/Cargo.toml', '--target-dir', TARGET],
     // No incremental cache: it is as large as the build and is not reused
     // across instrumented builds.
     { cwd: ROOT, env: { ...process.env, SCHEMATA_TABLE_DIR: TABLE, CARGO_INCREMENTAL: '0' }, stdio: 'inherit' },
   )
   if (build.status !== 0) process.exit(2)
+}
+// A key no longer in the sources (its function lost `#[mutate]`, or was
+// renamed) leaves its file in the table: its mutants would count as not
+// reached on every run. Its file goes.
+for (const key of tabled()) {
+  if (!keyed.has(key)) {
+    console.log(`schemata: dropping ${key} from the table: no longer in the sources`)
+    rmSync(path.join(TABLE, `${key.replaceAll('::', '__')}.json`))
+  }
 }
 console.log('schemata: building the harness with the mutants compiled in')
 buildHarness()
@@ -198,7 +213,7 @@ if (first.failedTests.length > 0) {
   // A test that fails only in the instrumented build is a fault of the
   // instrumentation (a site that panics where the original does not), not of
   // the code: judging without it would hide the sites it reaches.
-  const plainBuild = spawnSync('cargo', ['build', '-q', '--manifest-path', 'harness/Cargo.toml'], { cwd: ROOT, stdio: 'inherit' })
+  const plainBuild = spawnSync('cargo', ['build', '-q', '--features', 'postgres', '--manifest-path', 'harness/Cargo.toml'], { cwd: ROOT, stdio: 'inherit' })
   if (plainBuild.status !== 0) process.exit(2)
   const plain = await runOracles('baseline-plain', { DRIZZLE_ORACLE_HARNESS: path.join(ROOT, 'harness/target/debug/drizzle-oracle-harness') }, false)
   const onlyInstrumented = first.failedTests.filter((t) => !plain.failedTests.includes(t))
@@ -207,7 +222,7 @@ if (first.failedTests.length > 0) {
     for (const t of onlyInstrumented) console.log(`  ${t}`)
     process.exit(2)
   }
-  PROPERTIES = `^(?!(?:${first.failedTests.map(escape).join('|')})$)drizzle-(?:push|migrate|query)-(?!.*random seed)`
+  PROPERTIES = `^(?!(?:${first.failedTests.map(escape).join('|')})$)drizzle-(?:push|migrate|query|pg-query)-(?!.*random seed)`
   console.log(`schemata: ${first.failedTests.length} tests fail with no mutant active and judge nothing:`)
   for (const t of first.failedTests) console.log(`  ${t}`)
 }
