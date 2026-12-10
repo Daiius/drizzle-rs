@@ -154,6 +154,8 @@ dependencies = [
  "hashbrown 0.17.2",
  "percent-encoding",
  "rusqlite",
+ "schemata",
+ "schemata-macro",
  "smallvec",
  "thiserror",
 ]
@@ -235,6 +237,8 @@ dependencies = [
  "drizzle-types",
  "pastey",
  "rusqlite",
+ "schemata",
+ "schemata-macro",
  "thiserror",
 ]
 
