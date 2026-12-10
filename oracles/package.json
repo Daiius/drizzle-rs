@@ -4,7 +4,7 @@
   "type": "module",
   "description": "Oracles (@tanstack/oracles) for drizzle-rs's push, run against the Rust harness in ./harness",
   "scripts": {
-    "harness": "cargo build --manifest-path harness/Cargo.toml",
+    "harness": "cargo build --manifest-path harness/Cargo.toml --features postgres",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src"

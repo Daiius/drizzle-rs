@@ -11,7 +11,7 @@ export const COLUMNS = ['id', 'a', 'b', 'n', 'm'] as const
 export type ColumnName = (typeof COLUMNS)[number]
 
 /** A row of `items`, by column name: `a` and `b` TEXT NOT NULL, `n` INTEGER NOT NULL, `m` TEXT. */
-export interface Item {
+export type Item = {
   readonly id: number
   readonly a: string
   readonly b: string
@@ -23,7 +23,7 @@ export const TAG_COLUMNS = ['id', 'item_id', 'label'] as const
 export type TagColumnName = (typeof TAG_COLUMNS)[number]
 
 /** A row of `tags`: `item_id` INTEGER NOT NULL (a row of `items`, or none), `label` TEXT NOT NULL. */
-export interface Tag {
+export type Tag = {
   readonly id: number
   readonly item_id: number
   readonly label: string
@@ -50,7 +50,8 @@ export const TARGETS: ReadonlyArray<Target> = ['unit', 'table', 'tuple', 'partia
  * joined to `items AS it` on the id; from `(SELECT every column FROM items)
  * AS d`; or `UNION ALL` of every row and the row with id 1. And through
  * `()` only: from `(SELECT n, m, a FROM items) AS d`; `tags` left joined to
- * `items`; `items AS it` left joined to `tags`.
+ * `items`; `items AS it` left joined to `tags`. PostgreSQL only:
+ * `SELECT DISTINCT ON (n) .. ORDER BY n, id`, the first row of each `n`.
  */
 export type Shape =
   | 'plain'
@@ -63,8 +64,9 @@ export type Shape =
   | 'derivedPartial'
   | 'tagsLeftJoin'
   | 'aliasLeftJoin'
+  | 'distinctOn'
 /** The targets each shape reads through: the ones that compile, and differ. */
-export const SHAPES: Readonly<Record<Shape, ReadonlyArray<Target>>> = {
+export const SHAPES: Readonly<Partial<Record<Shape, ReadonlyArray<Target>>>> = {
   plain: TARGETS,
   alias: ['unit', 'table', 'tuple', 'partial'],
   join: ['unit', 'partial'],
@@ -77,9 +79,16 @@ export const SHAPES: Readonly<Record<Shape, ReadonlyArray<Target>>> = {
   aliasLeftJoin: ['unit'],
 }
 
+export type Dialect = 'sqlite' | 'postgres'
+/** The shapes of each dialect, with their targets. */
+export const DIALECT_SHAPES: Readonly<Record<Dialect, Readonly<Partial<Record<Shape, ReadonlyArray<Target>>>>>> = {
+  sqlite: SHAPES,
+  postgres: { ...SHAPES, distinctOn: ['unit', 'table', 'partial'] },
+}
+
 /** The harness's request. */
 export interface Plan {
-  readonly op: 'query'
+  readonly op: 'query' | 'pgQuery'
   /** The columns of `items` in their order in the database. */
   readonly order: ReadonlyArray<ColumnName>
   /** The rows the table holds before the statement, in id order. */
@@ -124,7 +133,7 @@ const itemArb = (id: number): fc.Arbitrary<Item> =>
 const tagArb = (id: number): fc.Arbitrary<Tag> =>
   fc.record({ id: fc.constant(id), item_id: fc.integer({ min: 1, max: 4 }), label: letter })
 
-export const historyArb: fc.Arbitrary<History> = fc.record({
+export const historyArbOf = (dialect: Dialect): fc.Arbitrary<History> => fc.record({
   order: fc.shuffledSubarray([...COLUMNS], { minLength: COLUMNS.length, maxLength: COLUMNS.length }),
   count: fc.integer({ min: 0, max: 3 }),
   items: fc.tuple(itemArb(1), itemArb(2), itemArb(3)),
@@ -139,10 +148,12 @@ export const historyArb: fc.Arbitrary<History> = fc.record({
   tagsOrder: fc.shuffledSubarray([...TAG_COLUMNS], { minLength: TAG_COLUMNS.length, maxLength: TAG_COLUMNS.length }),
   tagCount: fc.integer({ min: 0, max: 3 }),
   tags: fc.tuple(tagArb(1), tagArb(2), tagArb(3)),
-  shape: fc.constantFrom(...(Object.keys(SHAPES) as Shape[])),
+  shape: fc.constantFrom(...(Object.keys(DIALECT_SHAPES[dialect]) as Shape[])),
 })
 
-export const resolve = (h: History): Plan => {
+export const historyArb = historyArbOf('sqlite')
+
+export const resolveOf = (dialect: Dialect) => (h: History): Plan => {
   const s = h.statement
   const statement: Statement =
     s.kind === 'select'
@@ -152,9 +163,9 @@ export const resolve = (h: History): Plan => {
         : s.kind === 'update'
           ? { kind: 'update', id: s.id, a: s.a, n: s.n }
           : { kind: 'delete', id: s.id }
-  const shape = s.kind === 'select' && SHAPES[h.shape].includes(h.target) ? h.shape : 'plain'
+  const shape = s.kind === 'select' && DIALECT_SHAPES[dialect][h.shape]?.includes(h.target) ? h.shape : 'plain'
   return {
-    op: 'query',
+    op: dialect === 'sqlite' ? 'query' : 'pgQuery',
     order: h.order,
     rows: h.items.slice(0, h.count),
     statement,
@@ -164,6 +175,8 @@ export const resolve = (h: History): Plan => {
     shape,
   }
 }
+
+export const resolve = resolveOf('sqlite')
 
 /** A row as read: the columns the target names, or a joined row `{ left, right }`. */
 export type ReadRow = { readonly [column: string]: unknown }
@@ -220,12 +233,19 @@ const selected = (plan: Plan): ReadonlyArray<ReadRow> => {
       return tags.map((t) => ({ left: t, right: rows.find((r) => r.id === t.item_id) ?? null }))
     case 'leftJoin':
     case 'aliasLeftJoin':
-      return rows.flatMap((r) => {
+      return rows.flatMap((r): ReadonlyArray<ReadRow> => {
         const matched = tags.filter((t) => t.item_id === r.id)
         return matched.length === 0 ? [{ left: r, right: null }] : matched.map((t) => ({ left: r, right: t }))
       })
     case 'selfJoin':
       return rows.map((r) => ({ left: r, right: r }))
+    case 'distinctOn':
+      return [...new Set(rows.map((r) => r.n))].map((n) =>
+        project(
+          target,
+          rows.filter((r) => r.n === n).reduce((x, y) => (y.id < x.id ? y : x)),
+        ),
+      )
   }
 }
 
@@ -243,25 +263,25 @@ export const model = (plan: Plan): Expected => {
   const s = plan.statement
   let read: ReadonlyArray<ReadRow>
   let stored: ReadonlyArray<Item>
+  const returned = (rows: ReadonlyArray<Item>) => rows.map((r) => project(plan.target, r))
   switch (s.kind) {
     case 'select':
       read = selected(plan)
       stored = plan.rows
       break
     case 'insert':
-      read = [s.row]
+      read = returned([s.row])
       stored = byId([...plan.rows, s.row])
       break
     case 'update':
-      read = plan.rows.filter((r) => r.id === s.id).map((r) => ({ ...r, a: s.a, n: s.n }))
+      read = returned(plan.rows.filter((r) => r.id === s.id).map((r) => ({ ...r, a: s.a, n: s.n })))
       stored = plan.rows.map((r) => (r.id === s.id ? { ...r, a: s.a, n: s.n } : r))
       break
     case 'delete':
-      read = plan.rows.filter((r) => r.id === s.id)
+      read = returned(plan.rows.filter((r) => r.id === s.id))
       stored = plan.rows.filter((r) => r.id !== s.id)
       break
   }
-  if (s.kind !== 'select') read = read.map((r) => project(plan.target, r as Item))
   if (read.length === 0) events.push('no row read')
   return { read: canonicalRows(read), stored, events }
 }

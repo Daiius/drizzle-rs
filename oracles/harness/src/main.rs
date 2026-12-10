@@ -24,7 +24,20 @@
 //! file to which the harness appends, on exit, the sites reached and infected
 //! and the most sites one request passed).
 
+#[cfg(feature = "postgres")]
+mod pg_query;
 mod query;
+
+/// The `pgQuery` request; without the `postgres` feature, a setup error.
+fn pg_query(value: Value) -> Value {
+    #[cfg(feature = "postgres")]
+    return pg_query::run(&serde_json::from_value(value).expect("a pgQuery request"));
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = value;
+        json!({ "setup": "the harness was built without the postgres feature" })
+    }
+}
 
 use std::borrow::Cow;
 use std::io::{BufRead, Write};
@@ -897,9 +910,12 @@ fn main() {
         }
         #[cfg(feature = "schemata")]
         schemata::begin_call();
+        let op = value.get("op").and_then(Value::as_str);
         #[allow(unused_mut)]
-        let mut answer = if value.get("op").and_then(Value::as_str) == Some("query") {
+        let mut answer = if op == Some("query") {
             query::run(&serde_json::from_value(value).expect("a query request"))
+        } else if op == Some("pgQuery") {
+            pg_query(value)
         } else {
             let req: Request = serde_json::from_value(value).expect("a request");
             match req.op.as_deref() {

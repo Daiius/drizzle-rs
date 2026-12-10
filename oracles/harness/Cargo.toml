@@ -16,8 +16,11 @@ rusqlite = { version = ">=0.36, <0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemata = { path = "../schemata", optional = true }
+postgres = { version = ">=0.19.11, <0.20", optional = true }
 
 [features]
+# The `pgQuery` request, on the PostgreSQL that DRIZZLE_ORACLE_PG_URL names.
+postgres = ["dep:postgres", "drizzle/postgres-sync"]
 # Every mutant of the owned push code compiled in (see ../schemata).
 schemata = ["dep:schemata", "drizzle/schemata"]
 
