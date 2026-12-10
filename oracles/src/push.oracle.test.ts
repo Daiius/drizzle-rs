@@ -167,7 +167,7 @@ const checkFk = (p: Plan, o: ReadonlyArray<Observation>): Verdict => {
 // --- the properties ---
 
 const LIMITS =
-  'SQLite only; tables a (may be renamed c) and b, up to three columns of every storage affinity, each maybe unique, indexed, generated (id * 2) or with a constant or CURRENT_TIMESTAMP default; b.a_id maybe a foreign key to a (CASCADE or NO ACTION); renames answered through push_with, other new tables and columns answered "created". No composite keys or indexes, partial indexes, checks, views or rebuild-data plans; a column generated on either side keeps its type. Column order is not compared.'
+  'SQLite only; tables a (may be renamed c) and b, up to three columns of every storage affinity, each maybe unique, indexed, generated (id * 2) or with a constant or CURRENT_TIMESTAMP default; b.a_id maybe a foreign key to a (CASCADE or NO ACTION); renames answered through push_with, other new tables and columns answered "created", and maybe one more answer that cannot be applied (any kind of hint; push_with is never strict). No composite keys or indexes, partial indexes, checks, views or rebuild-data plans. Column order is not compared. How a change is applied (a rebuild where ALTER TABLE suffices) is not observed, only the state it leaves; nor are Plan.warnings. Rows never break a foreign key before the change: whether a change that rebuilds nothing must still check existing violations is undecided (Daiji Yamashita, 2026-12-10).'
 
 oracleProperty({
   id: 'drizzle-push-converges',
@@ -226,9 +226,9 @@ oracleProperty({
   owns: ['src/harness.ts'],
   law: {
     statement:
-      'For every schema prev, rows, rename answers, foreign-key enforcement and schema cur, a push of cur that drops a table holding a row, drops a column in which a row holds a value, changes a column\'s storage affinity, or leaves a row against a NOT NULL or UNIQUE constraint or a foreign key that cur adds fails, and the schema and the rows are then as before.',
+      'For every schema prev, rows, rename answers, foreign-key enforcement and schema cur, a push of cur that drops a table holding a row, drops a column in which a row holds a value, changes the storage affinity of a column whose values it copies (one generated on neither side), or leaves a row against a NOT NULL or UNIQUE constraint or a foreign key that cur adds fails, and so does one with a rename answer whose `to` names a table or column that cur adds and whose `from` names none that it drops (an answer with a schema names none on SQLite), and the schema and the rows are then as before.',
     authority:
-      'push\'s docs: "A push that would drop a table or column holding rows fails and applies nothing", "the transaction is rolled back"; "holding rows" read as drizzle-kit\'s push reads it (a value that is not NULL), by decision of Daiji Yamashita (GitHub Daiius), 2026-12-10; migrations/src/sqlite/rebuild_data.rs: "A diff that changes a column\'s affinity therefore fails unless a rebuild-data plan says how to convert it"',
+      'push\'s docs: "A push that would drop a table or column holding rows fails and applies nothing", "the transaction is rolled back"; "holding rows" read as drizzle-kit\'s push reads it (a value that is not NULL), by decision of Daiji Yamashita (GitHub Daiius), 2026-12-10; migrations/src/sqlite/rebuild_data.rs: "A diff that changes a column\'s affinity therefore fails unless a rebuild-data plan says how to convert it", read with its reason, that the copy "silently reinterprets data"; DiffOptions::strict_renames: a hint that cannot be applied "is an error instead of being skipped" when true, and is skipped otherwise; rename_questions\' docs: an error when "a rename hint names a created entity as `to` but its `from` is not a deleted entity of that kind in scope", with an answer with a schema out of scope on SQLite by decision of Daiji Yamashita (GitHub Daiius), 2026-12-10',
     limits: `${LIMITS} When a refusal and a broken constraint both apply, the refusal is expected; when both refusals apply, either is accepted. An error's message is not compared, only its kind.`,
   },
   histories,

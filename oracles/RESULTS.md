@@ -9,20 +9,21 @@ production code differs from upstream only by `#[cfg_attr(feature =
 
 | Oracle | Law | Result | Generated histories that break it (seed 20261211) |
 |---|---|---|---|
-| push | push converges | **fails** | 18 / 1000 (1.8%) |
+| push | push converges | **fails** | 20 / 1000 (2.0%) |
 | push | push keeps the data | **fails** (the same histories) | |
-| push | a failed push changes nothing | **fails** | 82 / 1000 (8.2%) |
+| push | a failed push changes nothing | **fails** | 88 / 1000 (8.8%) |
 | push | push restores foreign-key enforcement | passes | 0 / 1000 |
 | migrate | a migration converges | passes | 0 / 1000 |
-| migrate | a migration keeps the data and names what it drops | passes | 0 / 1000 |
+| migrate | a migration keeps the data and names what it drops | **fails** | 6 / 1000 (0.6%) |
 | migrate | a failed migration changes nothing | passes | 0 / 1000 |
 | migrate | migrate restores foreign-key enforcement | passes | 0 / 1000 |
 
-The push failures, 100 / 1000 (10.0%) in all, are all one class of bug
-(below). Rerun: `pnpm test` (the oracles), `pnpm exec tsx scripts/measure.ts
-1000 20261211 <push|migrate>` (the shares).
+The failures are two classes of bug, both in `Plan::data_loss` (below): push
+108 / 1000 (10.8%), migrate 6 / 1000 (0.6%). Rerun: `pnpm test` (the
+oracles), `pnpm exec tsx scripts/measure.ts 1000 20261211 <push|migrate>` (the
+shares).
 
-### The class of bug behind the failing push laws
+### Bug 1: a renamed table's dropped column
 
 Rule broken: a push that renames a table (a `rename_table` answer) and drops
 one of that table's columns either refuses the drop, when a row holds a value
@@ -39,24 +40,65 @@ where the table still has its old name. `migrate` never counts, and is not
 affected. The PostgreSQL and MySQL `push_with` count the same way; they were
 not run.
 
-Share: 162 / 1000 generated histories rename a table and drop one of its
-columns; 100 of them break a law. The other 62 are expected to fail for
-another reason (an affinity change, a broken constraint), and the oracle
-compares only the kind of an error, not its message.
+Share (push): 162 / 1000 generated histories rename a table and drop one of
+its columns; 100 of them break a law (82 expected `refused: data loss`, 18
+expected `ok`). The other 62 are expected to fail for another reason (an
+affinity change, a broken constraint), and the oracle compares only the kind
+of an error.
 
-Constructed histories that show it: "rename a table and drop one of its
-columns with values" (a failed push changes nothing: expected `refused: data
-loss`) and "rename a table and drop one of its columns whose values are all
-NULL" (push converges and push keeps the data: expected `ok`).
+Constructed histories: "rename a table and drop one of its columns with
+values", "rename a table and drop one of its columns whose values are all
+NULL".
 
 Probe: `probes/run.sh probes/rename-drop.jsonl` prints
 
 ```text
-push: {'a': ['x', 'y']} -> {'c': ['y']}, renames [['a', 'c']], rows {'a': [{'id': 1, 'x': 1, 'y': 'b'}]}: error: Rusqlite error: no such table: c
-push: {'a': ['x', 'y']} -> {'c': ['y']}, renames [['a', 'c']], rows {'a': [{'id': 1, 'x': None, 'y': 'b'}]}: error: Rusqlite error: no such table: c
-push: {'a': ['x', 'y']} -> {'a': ['y']}, renames [], rows {'a': [{'id': 1, 'x': 1, 'y': 'b'}]}: refused: data loss
-migrate: {'a': ['x', 'y']} -> {'c': ['y']}, renames [['a', 'c']], rows {'a': [{'id': 1, 'x': 1, 'y': 'b'}]}: ok
+push: {'a': ['x', 'y']} -> {'c': ['y']}, renames [['a', 'c']], rows {'a': [{'id': 1, 'x': 1, 'y': 'b'}]}: error: Rusqlite error: no such table: c, rows after {'a': [{'id': 1, 'x': 1, 'y': 'b'}]}
+push: {'a': ['x', 'y']} -> {'c': ['y']}, renames [['a', 'c']], rows {'a': [{'id': 1, 'x': None, 'y': 'b'}]}: error: Rusqlite error: no such table: c, rows after {'a': [{'id': 1, 'x': None, 'y': 'b'}]}
+push: {'a': ['x', 'y']} -> {'a': ['y']}, renames [], rows {'a': [{'id': 1, 'x': 1, 'y': 'b'}]}: refused: data loss, rows after {'a': [{'id': 1, 'x': 1, 'y': 'b'}]}
+migrate: {'a': ['x', 'y']} -> {'c': ['y']}, renames [['a', 'c']], rows {'a': [{'id': 1, 'x': 1, 'y': 'b'}]}: ok, rows after {'c': [{'id': 1, 'y': 'b'}]}, data_loss [['c', 'x']]
 ```
+
+### Bug 2: an answer the diff skips still renames in `data_loss`
+
+Rule broken: a rename answer that cannot be applied (a table or column that
+is not there, a table to one that already exists) is skipped when
+`strict_renames` is off (`DiffOptions::strict_renames`: "a hint that cannot
+be applied ... is an error instead of being skipped"), so it changes nothing.
+The diff skips it, but `data_loss` applies it to the names anyway (it does
+not check that the hint matches the snapshots). Then:
+
+- push counts a table that does not exist (`no such table: q`), or refuses a
+  drop that does not happen;
+- push lets a table holding rows be dropped without refusing, when the
+  answer renames it onto a table that stays (`a` to `b`): `data_loss` sees no
+  loss, the diff drops `a`. **Rows are lost** where push's docs promise a
+  refusal;
+- migrate's `Plan::data_loss` names a table or column that is not dropped
+  (`[q]`, `[a, w]`), or leaves out one that is (`a`).
+
+Share: push 30 / 1000 histories (3.0%) break a law with an answer that
+cannot be applied, 8 of them through this bug alone (7 errors, 1 silent drop
+of a table with rows); the other 22 also rename a table and drop one of its
+columns (bug 1). Migrate 6 / 1000 (0.6%). 200 / 1000 histories carry such an
+answer.
+
+Constructed histories: "answer a table rename to a table cur lacks", "answer
+a column rename to a column cur lacks", "answer a rename of a table with rows
+to a table prev has, and drop it", and "answer <kind>" for each of the 13
+kinds of `EXTRA_KINDS` (`src/pushModel.ts`).
+
+Probe: `probes/run.sh probes/unapplied-answer.jsonl` prints
+
+```text
+push: {'a': ['x'], 'b': ['x']} -> {'b': ['x']}, renames [['table a -> b']], rows {'a': [{'id': 1, 'x': 1}], 'b': []}: ok, rows after {'b': []}
+migrate: {'a': ['x'], 'b': ['x']} -> {'b': ['x']}, renames [['table a -> b']], rows {'a': [{'id': 1, 'x': 1}], 'b': []}: ok, rows after {'b': []}, data_loss []
+push: {'a': ['x']} -> {'a': ['x']}, renames [['table a -> q']], rows {'a': [{'id': 1, 'x': 1}]}: error: Rusqlite error: no such table: q, rows after {'a': [{'id': 1, 'x': 1}]}
+migrate: {'a': ['x']} -> {'a': ['x']}, renames [['table a -> q']], rows {'a': [{'id': 1, 'x': 1}]}: ok, rows after {'a': [{'id': 1, 'x': 1}]}, data_loss [['q', None]]
+```
+
+Bugs 1 and 2 share a cause: `data_loss` reads the rename answers on its own
+instead of using the renames the diff applied.
 
 ### Decisions that shaped the laws
 
@@ -71,26 +113,46 @@ migrate: {'a': ['x', 'y']} -> {'c': ['y']}, renames [['a', 'c']], rows {'a': [{'
   neither side).
 - A change of the spelling of a TEXT type (`varchar(8)` to `text`) is no
   change (`canonical_sqlite_type`).
+- A column generated on either side may change its storage affinity: the
+  refusal's stated reason is the copy of values, and such a column's values
+  are not copied.
+- A rename answer whose `to` names a table or column the change adds, and
+  whose `from` names none it drops, fails the change whatever
+  `strict_renames` says (`rename_questions`' docs), when the change both adds
+  and drops one of that kind; an answer with a schema names none on SQLite
+  (owner's decision: drizzle-kit has no counterpart, and an error lets the
+  user see the mistake). `DiffOptions::strict_renames`' docs say an answer
+  "unsupported for the dialect" is skipped; this is where the two docs
+  disagree, and the implementation follows `rename_questions`.
 - Column order is not compared.
 
 ## The gap check
 
 `pnpm exec tsx scripts/schemata-gaps.ts --jobs 4`, on 21 functions of the
 SQLite push and migrate paths. Tests that fail with no mutant active judge
-nothing (the six push tests behind the bug above), nor do random-seed tests.
+nothing (the 21 behind the bugs above), nor do random-seed tests.
 
-338 mutants: 167 killed, 53 gaps, 29 not infected, 89 not reached.
+338 mutants: 200 killed, 48 gaps, 15 not infected, 75 not reached.
 
-The 53 gaps, by what the oracles do not see:
+The 48 gaps, by what the oracles do not see:
 
 | Class | Gaps | Where | What the mutant changes |
 |---|---|---|---|
 | How a change is applied | 29 | `collect_tables_to_recreate` (12), `apply_sqlite_column_rename` (11), `apply_sqlite_table_rename` (5), `append_drop_table_stmts` (1) | The statements, not the end state: a table rebuilt where `ALTER TABLE` suffices, an index dropped and created again. Probe: with mutant 130387796951054, "drop a column and add one like it" migrates with a rebuild instead of `ALTER TABLE ADD` and `DROP COLUMN`. The unmutated code also rebuilds a table to rename a unique column. |
+| `Plan::warnings` | 8 | `compute_migration_with_inference` | The warnings for a NOT NULL column without a default, and for stored generated columns. |
+| Only the error message | 4 | `apply_sqlite_rename_hints` | The check of an answer's names (`!name.trim().is_empty()`, `from == to`): without it, the check that the answer matches the snapshots rejects the same answers, with another message. |
 | Foreign-key violations already in the database | 3 | `push_with` (1), `Migration::sqlite_execution` (1), `migrate_inner` (1) | `PRAGMA foreign_key_check` runs, or enforcement is suspended, when the change rebuilds nothing. Visible only when rows already break a declared key, which the grammar does not make. |
-| `Plan::warnings` | 8 | `compute_migration_with_inference` | The warnings for a NOT NULL column without a default, and for stored generated columns. No oracle reads warnings. |
-| Outside the grammar | 11 | `apply_sqlite_rename_hints` (8), `compute_migration_with_inference` (3) | Hint kinds that SQLite rejects (schema, enum, index, constraint), hints that match no table or column, views, and the statements of inferred renames (inference is off in `diff_with`). |
-| Type changes of generated columns | 1 | `changed_affinities` | The affinity check for a column generated on either side. The grammar keeps such a column's type. |
+| Outside the grammar | 3 | `compute_migration_with_inference` | Views, and the statements of inferred renames (inference is off in `diff_with`). |
 | Release of a finished statement | 1 | `migrate_inner` | `drop(statement)` of a statement whose rows were all read. |
+
+The rename answers that cannot be applied, and the affinity of generated
+columns, were gaps (10) until the grammar took them in; that is how bug 2
+turned up.
+
+Decisions on these (Daiji Yamashita, 2026-12-10), written into the laws'
+limits: how a change is applied is not observed, only the state it leaves;
+`Plan.warnings` are not observed; whether a change that rebuilds nothing
+must check foreign-key violations already in the database is left undecided.
 
 ## Measurement fixes made on the way
 

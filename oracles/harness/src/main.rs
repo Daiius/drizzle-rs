@@ -34,7 +34,9 @@ use drizzle_migrations::sqlite::ddl::{
     UniqueConstraintDef,
 };
 use drizzle_migrations::sqlite::{SQLiteDDL, SQLiteSnapshot};
-use drizzle_migrations::{CreateHint, DiffOptions, Migration, RenameHints, RenameKind, Tracking};
+use drizzle_migrations::{
+    ConstraintKind, CreateHint, DiffOptions, Migration, RenameHints, RenameKind, Tracking,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -93,6 +95,51 @@ struct Renames {
     tables: Vec<(String, String)>,
     #[serde(default)]
     columns: Vec<(String, String, String)>,
+    /// Answers beyond the plan's renames, which the oracles expect to be
+    /// skipped (or refused under `strict`): any kind, any names.
+    #[serde(default)]
+    extra: Vec<Extra>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum Extra {
+    Table {
+        from: String,
+        to: String,
+    },
+    TableIn {
+        from: String,
+        to: String,
+    },
+    Column {
+        table: String,
+        from: String,
+        to: String,
+    },
+    ColumnIn {
+        table: String,
+        from: String,
+        to: String,
+    },
+    Index {
+        table: String,
+        from: String,
+        to: String,
+    },
+    Constraint {
+        table: String,
+        from: String,
+        to: String,
+    },
+    Enum {
+        from: String,
+        to: String,
+    },
+    Schema {
+        from: String,
+        to: String,
+    },
 }
 
 fn yes() -> bool {
@@ -114,6 +161,9 @@ struct Request {
     /// applied.
     #[serde(rename = "fkOn", default = "yes")]
     fk_on: bool,
+    /// migrate only: `DiffOptions::strict_renames` (push_with has no such option).
+    #[serde(default)]
+    strict: bool,
 }
 
 fn leak(s: &str) -> &'static str {
@@ -311,6 +361,8 @@ fn error_kind(m: String) -> String {
         "refused: data loss".into()
     } else if m.contains("change storage affinity") {
         "refused: affinity".into()
+    } else if m.contains("Configuration error") && m.contains("hint") {
+        format!("refused: rename answer: {m}")
     } else {
         format!("error: {m}")
     }
@@ -348,6 +400,20 @@ fn hints(prev: &Schema, cur: &Schema, renames: &Renames) -> RenameHints {
     }
     for (table, from, to) in &renames.columns {
         hints = hints.rename_column(table, from, to);
+    }
+    for e in &renames.extra {
+        hints = match e {
+            Extra::Table { from, to } => hints.rename_table(from, to),
+            Extra::TableIn { from, to } => hints.rename_table_in("main", from, to),
+            Extra::Column { table, from, to } => hints.rename_column(table, from, to),
+            Extra::ColumnIn { table, from, to } => hints.rename_column_in("main", table, from, to),
+            Extra::Index { table, from, to } => hints.rename_index(table, from, to),
+            Extra::Constraint { table, from, to } => {
+                hints.rename_constraint(ConstraintKind::Unique, table, from, to)
+            }
+            Extra::Enum { from, to } => hints.rename_enum(from, to),
+            Extra::Schema { from, to } => hints.rename_schema(from, to),
+        };
     }
     let was = |name: &str| {
         renames
@@ -639,7 +705,9 @@ fn run_migrate(req: &Request) -> Value {
         return json!({ "setup": e });
     }
     f.set_fk(req.fk_on);
-    let options = DiffOptions::new().with_renames(hints(&req.prev, &req.cur, &req.renames));
+    let options = DiffOptions::new()
+        .with_renames(hints(&req.prev, &req.cur, &req.renames))
+        .strict_renames(req.strict);
     let generated = caught(|| {
         drizzle_migrations::diff_with(&snapshot(&req.prev), &snapshot(&req.cur), &options)
     });

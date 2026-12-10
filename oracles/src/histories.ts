@@ -3,7 +3,7 @@
 
 import type { Observation } from '@tanstack/oracles'
 import { run, type Answer } from './harness'
-import { historyArb, normalizeNow, type ColType, type Expected, type History, type Plan, type RowGen, type Slot, type SlotGen, type Spec, type TableGen } from './pushModel'
+import { EXTRA_KINDS, historyArb, normalizeNow, type ColType, type Expected, type History, type Plan, type RowGen, type Slot, type SlotGen, type Spec, type TableGen } from './pushModel'
 
 /**
  * Runs the plan and observes the answer. A `CURRENT_TIMESTAMP` value taken
@@ -17,8 +17,8 @@ export const driver = async (plan: Plan, observe: (checkpoint: string, value: un
 
 export const answer = (o: ReadonlyArray<Observation>) => o.find((x) => x.checkpoint === 'apply')?.value as Answer | undefined
 
-/** A result's kind: `error: <message>` counts as `error`. */
-export const kind = (r: string | undefined) => (r?.startsWith('error: ') ? 'error' : r)
+/** A result's kind: `error: <message>` counts as `error`, `refused: rename answer: <message>` as `refused: rename answer`. */
+export const kind = (r: string | undefined) => (r?.startsWith('error: ') ? 'error' : r?.startsWith('refused: rename answer: ') ? 'refused: rename answer' : r)
 
 /** Replaces the answer in a trace, for calibrations. */
 export const corrupt = (change: (a: Answer) => Answer) => (trace: ReadonlyArray<Observation>) =>
@@ -62,6 +62,8 @@ const history = (h: Pick<History, 'tables' | 'rows'> & Partial<History>): Histor
   fk: { prev: null, cur: null },
   renameA: false,
   fkOn: true,
+  extra: null,
+  strict: false,
   ...h,
 })
 const keyed = { prev: 'cascade', cur: 'cascade' } as const
@@ -460,6 +462,110 @@ export const constructed: Array<{ name: string; enters: string[]; build: (h: His
         rows: { a: [row(1, { y: 1 })], b: [] },
       }),
   },
+  {
+    name: 'answer a table rename to a table cur lacks',
+    enters: ['answer table to a missing table'],
+    build: () =>
+      history({
+        extra: 'table to a missing table',
+        tables: { a: table(true, true, { x: { prev: spec('integer'), cur: 'same' } }), b: none },
+        rows: { a: [row(1, { x: 1 })], b: [] },
+      }),
+  },
+  {
+    name: 'answer a column rename to a column cur lacks',
+    enters: ['answer column to a missing column'],
+    build: () =>
+      history({
+        extra: 'column to a missing column',
+        tables: { a: table(true, true, { x: { prev: spec('integer'), cur: 'same' } }), b: none },
+        rows: { a: [row(1, { x: 1 })], b: [] },
+      }),
+  },
+  {
+    name: 'answer a rename of a table with rows to a table prev has, and drop it',
+    enters: ['answer table to a table prev has', 'drop a table with rows'],
+    build: () =>
+      history({
+        extra: 'table to a table prev has',
+        tables: { a: table(true, false, { x: { prev: spec('integer'), cur: 'same' } }), b: table(true, true, { x: { prev: spec('integer'), cur: 'same' } }) },
+        rows: { a: [row(1, { x: 1 })], b: [] },
+      }),
+  },
+  {
+    name: 'answer an index rename',
+    enters: ['answer index'],
+    build: () =>
+      history({
+        extra: 'index',
+        tables: { a: table(true, true, { x: { prev: spec('integer', { index: true }), cur: 'same' } }), b: none },
+        rows: { a: [row(1, { x: 1 })], b: [] },
+      }),
+  },
+  {
+    name: 'answer a rename from a table prev lacks, strictly',
+    enters: ['answer table from a missing table'],
+    build: () =>
+      history({
+        extra: 'table from a missing table',
+        strict: true,
+        tables: { a: table(true, true, { x: { prev: spec('integer'), cur: 'same' } }), b: none },
+        rows: { a: [row(1, { x: 1 })], b: [] },
+      }),
+  },
+  {
+    name: 'change the affinity of a generated column',
+    enters: ['change the affinity of a generated column', 'make a column generated'],
+    build: () =>
+      history({
+        tables: {
+          a: table(true, true, {
+            x: { prev: spec('integer', { generated: 'stored' }), cur: spec('text', { generated: 'stored' }) },
+            y: { prev: spec('text'), cur: spec('integer', { generated: 'virtual' }) },
+          }),
+          b: none,
+        },
+        rows: { a: [row(1, { y: 1 })], b: [] },
+      }),
+  },
+  {
+    name: 'answer a rename between a dropped and an added table, with a schema',
+    enters: ['refuse an answer to an added one from no dropped one', 'answer table in a schema, from a dropped table to an added one', 'drop a table with rows', 'add a table'],
+    build: () =>
+      history({
+        extra: 'table in a schema, from a dropped table to an added one',
+        tables: { a: table(true, false, { x: { prev: spec('integer'), cur: 'same' } }), b: table(false, true, { x: { prev: spec('integer'), cur: 'same' } }) },
+        rows: { a: [row(1, { x: 1 })], b: [] },
+      }),
+  },
+  {
+    name: 'answer a rename between a dropped and an added column, with a schema',
+    enters: ['refuse an answer to an added one from no dropped one', 'answer column in a schema, from a dropped column to an added one', 'drop a column with values'],
+    build: () =>
+      history({
+        extra: 'column in a schema, from a dropped column to an added one',
+        tables: { a: table(true, true, { x: { prev: spec('integer'), cur: 'drop' }, y: { prev: null, cur: spec('integer') } }), b: none },
+        rows: { a: [row(1, { x: 1 })], b: [] },
+      }),
+  },
+  // Every kind of answer that cannot be applied, skipped and strictly, over
+  // two tables with rows.
+  ...EXTRA_KINDS.flatMap((extra) =>
+    [false, true].map((strict) => ({
+      name: `answer ${extra}${strict ? ', strictly' : ''}`,
+      enters: [`answer ${extra}`],
+      build: () =>
+        history({
+          extra,
+          strict,
+          tables: {
+            a: table(true, true, { x: { prev: spec('integer', { index: true }), cur: 'same' }, y: { prev: spec('text', { unique: true }), cur: 'same' } }),
+            b: table(true, true, { x: { prev: spec('integer'), cur: 'same' } }),
+          },
+          rows: { a: [row(1, { x: 1, y: 1 })], b: [row(1, { x: 2 })] },
+        }),
+    })),
+  ),
 ]
 
 export const STATES = [...new Set([...constructed.flatMap((c) => c.enters)])]

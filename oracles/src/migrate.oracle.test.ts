@@ -135,7 +135,7 @@ const checkFk = (p: Plan, o: ReadonlyArray<Observation>): Verdict => {
 // --- the properties ---
 
 const LIMITS =
-  'SQLite only; the grammar of the push oracle (tables a, maybe renamed c, and b; three columns of every affinity, maybe unique, indexed, generated or with a CURRENT_TIMESTAMP default; b.a_id maybe a foreign key with CASCADE or NO ACTION). The first migration is diff from nothing to prev, the second diff_with from prev to cur with the rename answers. Column order is not compared.'
+  'SQLite only; the grammar of the push oracle (tables a, maybe renamed c, and b; three columns of every affinity, maybe unique, indexed, generated or with a CURRENT_TIMESTAMP default; b.a_id maybe a foreign key with CASCADE or NO ACTION). The first migration is diff from nothing to prev, the second diff_with from prev to cur with the rename answers, maybe one more that cannot be applied, and maybe strict_renames. Column order is not compared. How a change is applied (a rebuild where ALTER TABLE suffices) is not observed, only the state it leaves; nor are Plan.warnings. Rows never break a foreign key before the change: whether a change that rebuilds nothing must still check existing violations is undecided (Daiji Yamashita, 2026-12-10).'
 
 oracleProperty({
   id: 'drizzle-migrate-converges',
@@ -194,9 +194,9 @@ oracleProperty({
   owns: ['src/harness.ts'],
   law: {
     statement:
-      'For every schema prev, rows, rename answers, foreign-key enforcement and schema cur, a migration from prev to cur under which a row breaks a NOT NULL or UNIQUE constraint or a foreign key that cur adds fails, and so does a diff that changes a column\'s storage affinity; after either, the schema, the rows and the tracking table are as before.',
+      'For every schema prev, rows, rename answers, foreign-key enforcement and schema cur, a migration from prev to cur under which a row breaks a NOT NULL or UNIQUE constraint or a foreign key that cur adds fails, and so does a diff that changes the storage affinity of a column whose values it copies (one generated on neither side) or one under strict_renames with an answer that cannot be applied, or one with a rename answer whose `to` names a table or column that cur adds and whose `from` names none that it drops (an answer with a schema names none on SQLite); after either, the schema, the rows and the tracking table are as before.',
     authority:
-      'migrate\'s docs: "all in one BEGIN IMMEDIATE transaction. An interrupted run rolls back completely and leaves nothing to clean up", "PRAGMA foreign_key_check must pass before COMMIT"; migrations/src/sqlite/rebuild_data.rs: "A diff that changes a column\'s affinity therefore fails unless a rebuild-data plan says how to convert it"',
+      'migrate\'s docs: "all in one BEGIN IMMEDIATE transaction. An interrupted run rolls back completely and leaves nothing to clean up", "PRAGMA foreign_key_check must pass before COMMIT"; migrations/src/sqlite/rebuild_data.rs: "A diff that changes a column\'s affinity therefore fails unless a rebuild-data plan says how to convert it", read with its reason, that the copy "silently reinterprets data"; DiffOptions::strict_renames: a hint that cannot be applied "is an error instead of being skipped" when true, and is skipped otherwise; rename_questions\' docs: an error when "a rename hint names a created entity as `to` but its `from` is not a deleted entity of that kind in scope", with an answer with a schema out of scope on SQLite by decision of Daiji Yamashita (GitHub Daiius), 2026-12-10',
     limits: `${LIMITS} An error's message is not compared, only its kind.`,
   },
   histories,

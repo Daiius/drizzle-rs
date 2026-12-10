@@ -11,7 +11,10 @@ import json, sys
 req = json.loads(sys.argv[1]); a = json.load(sys.stdin)
 prev = {t["name"]: [c["name"] for c in t["columns"]] for t in req["prev"]["tables"]}
 cur = {t["name"]: [c["name"] for c in t["columns"]] for t in req["cur"]["tables"]}
-renames = req.get("renames", {}).get("tables", [])
-print("%s: %s -> %s, renames %s, rows %s: %s" % (req["op"], prev, cur, renames, req["rows"], a.get("result")))
+r = req.get("renames", {})
+renames = r.get("tables", []) + [["%s %s -> %s" % (e["kind"], e["from"], e["to"])] for e in r.get("extra", [])]
+after = a.get("rows")
+loss = a.get("dataLoss")
+print("%s: %s -> %s, renames %s, rows %s: %s, rows after %s%s" % (req["op"], prev, cur, renames, req["rows"], a.get("result"), after, "" if loss is None else ", data_loss %s" % loss))
 ' "$line"
 done < "$1"

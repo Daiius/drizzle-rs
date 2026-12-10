@@ -93,7 +93,40 @@ export interface History {
   readonly fkOn: boolean
   readonly tables: Readonly<Record<TableName, TableGen>>
   readonly rows: Readonly<Record<TableName, ReadonlyArray<RowGen>>>
+  /** One more rename answer, of a shape that cannot be applied to the plan's schemas (see `extraHint`), or none. */
+  readonly extra: ExtraKind | null
+  /** migrate only: `DiffOptions::strict_renames`. */
+  readonly strict: boolean
 }
+
+/**
+ * Rename answers that cannot be applied: a table answer from a table `prev`
+ * has to one `cur` lacks, from one `prev` lacks, between two tables `prev`
+ * has, from a table to itself, or with a schema; a column answer from a
+ * column to one `cur` lacks, from one `prev` lacks, on a table neither has,
+ * or from a column to itself, or with a schema (also between a dropped and
+ * an added one, which the answer would rename without its schema); and the
+ * kinds SQLite has nothing for (index,
+ * constraint, enum, schema). The names `q` and `w` are in no schema.
+ */
+export const EXTRA_KINDS = [
+  'table to a missing table',
+  'table from a missing table',
+  'table to a table prev has',
+  'table to itself',
+  'table in a schema',
+  'table in a schema, from a dropped table to an added one',
+  'column to a missing column',
+  'column from a missing column',
+  'column of a missing table',
+  'column to itself',
+  'column in a schema, from a dropped column to an added one',
+  'index',
+  'constraint',
+  'enum',
+  'schema',
+] as const
+export type ExtraKind = (typeof EXTRA_KINDS)[number]
 
 const small = fc.integer({ min: 0, max: 3 })
 const specArb: fc.Arbitrary<Spec> = fc.record({
@@ -136,6 +169,8 @@ export const historyArb: fc.Arbitrary<History> = fc.record({
   fkOn: fc.oneof({ weight: 3, arbitrary: fc.constant(true) }, { weight: 1, arbitrary: fc.constant(false) }),
   tables: fc.record({ a: tableArb, b: tableArb }),
   rows: fc.record({ a: rowsArb, b: rowsArb }),
+  extra: fc.oneof({ weight: 4, arbitrary: fc.constant(null) }, { weight: 1, arbitrary: fc.constantFrom(...EXTRA_KINDS) }),
+  strict: fc.boolean(),
 })
 
 // --- the plan (the harness's request) ---
@@ -163,10 +198,15 @@ export interface Table {
 export interface Schema {
   readonly tables: ReadonlyArray<Table>
 }
+export type ExtraHint =
+  | { readonly kind: 'table' | 'tableIn' | 'enum' | 'schema'; readonly from: string; readonly to: string }
+  | { readonly kind: 'column' | 'columnIn' | 'index' | 'constraint'; readonly table: string; readonly from: string; readonly to: string }
 export interface Renames {
   readonly tables: ReadonlyArray<readonly [string, string]>
   /** `[table, from, to]`, the table by its name in `cur`. */
   readonly columns: ReadonlyArray<readonly [string, string, string]>
+  /** Answers after the plan's renames that cannot be applied, with what makes them so. */
+  readonly extra: ReadonlyArray<ExtraHint & { readonly why: ExtraKind }>
 }
 export interface Plan {
   readonly op: 'push' | 'migrate'
@@ -176,6 +216,8 @@ export interface Plan {
   readonly cur: Schema
   readonly renames: Renames
   readonly fkOn: boolean
+  /** migrate only: `DiffOptions::strict_renames` (push_with is never strict). */
+  readonly strict: boolean
 }
 
 /** A small number as a value of the type: a letter for TEXT affinity, the number itself otherwise. */
@@ -228,12 +270,7 @@ const prevSchema = (h: History): Schema => ({
   })),
 })
 
-/**
- * `cur`: a renamed column takes its slot's new declaration, or keeps the old
- * one when the slot says `drop`. A column that is generated on either side
- * keeps its type (changing the type of a generated column is outside the
- * grammar).
- */
+/** `cur`: a renamed column takes its slot's new declaration, or keeps the old one when the slot says `drop`. */
 const curSchema = (h: History): Schema => ({
   tables: TABLES.filter((t) => present(h, t, 'cur')).map((t) => {
     const r = columnRename(h, t)
@@ -248,10 +285,7 @@ const curSchema = (h: History): Schema => ({
         const g = cols[from]
         const spec = curSpec(g) ?? (from !== s ? g.prev : null)
         if (!spec) return []
-        let n = norm(spec)
-        const p = g.prev && norm(g.prev)
-        if (p && (p.generated || n.generated)) n = { ...n, type: p.type }
-        return [column(s, n)]
+        return [column(s, norm(spec))]
       }),
     }
   }),
@@ -291,20 +325,74 @@ export const resolve = (h: History, op: Plan['op'] = 'push'): Plan => {
       return row
     })
   }
-  const renames: Renames = {
+  const renames: Omit<Renames, 'extra'> = {
     tables: renamesA(h) ? [['a', RENAMED_A]] : [],
     columns: TABLES.flatMap((t) => {
       const r = columnRename(h, t)
       return r ? [[curName(h, t), r[0], r[1]] as const] : []
     }),
   }
-  return { op, prev, rows, cur: curSchema(h), renames, fkOn: h.fkOn }
+  const cur = curSchema(h)
+  const extra = h.extra ? [{ ...extraHint(h.extra, prev, cur), why: h.extra }] : []
+  return { op, prev, rows, cur, renames: { ...renames, extra }, fkOn: h.fkOn, strict: op === 'migrate' && h.strict }
+}
+
+/** The answer of a kind (see `EXTRA_KINDS`), from the plan's schemas. */
+const extraHint = (k: ExtraKind, prev: Schema, cur: Schema): ExtraHint => {
+  const p = prev.tables[0]?.name ?? 'a'
+  const c = cur.tables[0]?.name ?? 'a'
+  // A table in both schemas (by its name in cur) and one of its columns in prev.
+  const both = cur.tables.find((t) => prev.tables.some((x) => x.name === t.name))
+  const col = both ? (prev.tables.find((x) => x.name === both.name)?.columns[0]?.name ?? 'x') : 'x'
+  const curCol = cur.tables[0]?.columns[0]?.name ?? 'x'
+  switch (k) {
+    case 'table to a missing table':
+      return { kind: 'table', from: p, to: 'q' }
+    case 'table from a missing table':
+      return { kind: 'table', from: 'q', to: c }
+    case 'table to a table prev has':
+      return prev.tables.length > 1 ? { kind: 'table', from: prev.tables[0].name, to: prev.tables[1].name } : { kind: 'table', from: p, to: p }
+    case 'table to itself':
+      return { kind: 'table', from: p, to: p }
+    case 'table in a schema':
+      return { kind: 'tableIn', from: p, to: 'q' }
+    case 'table in a schema, from a dropped table to an added one': {
+      const dropped = prev.tables.find((t) => !cur.tables.some((x) => x.name === t.name))
+      const added = cur.tables.find((t) => !prev.tables.some((x) => x.name === t.name))
+      return { kind: 'tableIn', from: dropped?.name ?? p, to: added?.name ?? 'q' }
+    }
+    case 'column in a schema, from a dropped column to an added one': {
+      for (const t of cur.tables) {
+        const was = prev.tables.find((x) => x.name === t.name)
+        const dropped = was?.columns.find((c) => !t.columns.some((x) => x.name === c.name))
+        const added = t.columns.find((c) => !was?.columns.some((x) => x.name === c.name))
+        if (dropped && added) return { kind: 'columnIn', table: t.name, from: dropped.name, to: added.name }
+      }
+      return { kind: 'columnIn', table: c, from: curCol, to: 'w' }
+    }
+    case 'column to a missing column':
+      return { kind: 'column', table: both?.name ?? 'a', from: col, to: 'w' }
+    case 'column from a missing column':
+      return { kind: 'column', table: c, from: 'w', to: curCol }
+    case 'column of a missing table':
+      return { kind: 'column', table: 'q', from: 'x', to: 'y' }
+    case 'column to itself':
+      return { kind: 'column', table: c, from: curCol, to: curCol }
+    case 'index':
+      return { kind: 'index', table: c, from: `${c}_x_idx`, to: `${c}_w_idx` }
+    case 'constraint':
+      return { kind: 'constraint', table: c, from: `${c}_x_unique`, to: `${c}_w_unique` }
+    case 'enum':
+      return { kind: 'enum', from: 'e', to: 'f' }
+    case 'schema':
+      return { kind: 'schema', from: 'main', to: 'q' }
+  }
 }
 
 // --- the model ---
 
 /** What applying `cur` may answer: `ok`, or the kinds of failure the contract allows. */
-export type Result = 'ok' | 'refused: data loss' | 'refused: affinity' | 'error'
+export type Result = 'ok' | 'refused: data loss' | 'refused: affinity' | 'refused: rename answer' | 'error'
 
 /** The value of `CURRENT_TIMESTAMP` at the change, which the model does not know: see `normalizeNow`. */
 export const NOW = '<now>'
@@ -354,6 +442,48 @@ export const model = (plan: Plan): Expected => {
   const columnFrom = (table: string, name: string) => plan.renames.columns.find(([t, , to]) => t === table && to === name)?.[1] ?? name
   const dataLoss: Array<readonly [string, string | null]> = []
   if (!plan.fkOn) events.push('apply with foreign keys off')
+  // A rename answer that cannot be applied is skipped, or, under
+  // strict_renames, refused (DiffOptions::strict_renames: "When `true`, a
+  // hint that cannot be applied (unknown object, invalid name, unsupported
+  // for the dialect) is an error instead of being skipped"). push_with is
+  // never strict. Skipped, it changes nothing: not the statements, the rows,
+  // nor what Plan::data_loss and push count as dropped.
+  //
+  // Whatever strict_renames says, a table or column answer whose `to` names
+  // one that cur adds, and whose `from` names none that the change drops, is
+  // refused (rename_questions' docs: an error when "a rename hint names a
+  // created entity as `to` but its `from` is not a deleted entity of that
+  // kind in scope"). A question, and so the check, comes up only when the
+  // change both adds and drops one of that kind (a column: on that table),
+  // as in drizzle-kit's resolvers. On SQLite an answer with a schema is in no
+  // scope (decision by Daiji Yamashita, 2026-12-10).
+  const addedTable = (n: string) => find(plan.cur, n) !== undefined && !find(plan.prev, tableFrom(n))
+  const droppedTable = (n: string) => find(plan.prev, n) !== undefined && !find(plan.cur, tableTo(n))
+  const columnsOf = (s: Schema, t: string | undefined) => (t === undefined ? undefined : find(s, t)?.columns)
+  const addedColumn = (t: string, n: string) => {
+    const was = columnsOf(plan.prev, tableFrom(t))
+    return was !== undefined && (columnsOf(plan.cur, t) ?? []).some((c) => c.name === n) && !was.some((c) => columnTo(t, c.name) === n)
+  }
+  const droppedColumn = (t: string, n: string) =>
+    (columnsOf(plan.prev, tableFrom(t)) ?? []).some((c) => c.name === n) && !(columnsOf(plan.cur, t) ?? []).some((c) => c.name === columnTo(t, n))
+  const dropsTable = plan.prev.tables.some((t) => droppedTable(t.name))
+  const dropsColumn = (t: string) => (columnsOf(plan.prev, tableFrom(t)) ?? []).some((c) => droppedColumn(t, c.name))
+  for (const e of plan.renames.extra) {
+    events.push(`answer ${e.why}`)
+    const unmatched =
+      e.kind === 'table' || e.kind === 'tableIn'
+        ? dropsTable && addedTable(e.to) && !(e.kind === 'table' && droppedTable(e.from))
+        : e.kind === 'column' || e.kind === 'columnIn'
+          ? dropsColumn(e.table) && addedColumn(e.table, e.to) && !(e.kind === 'column' && droppedColumn(e.table, e.from))
+          : false
+    if (unmatched) {
+      events.push('refuse an answer to an added one from no dropped one')
+      refusals.add('refused: rename answer')
+    } else if (plan.strict) {
+      events.push('refuse a rename answer under strict_renames')
+      refusals.add('refused: rename answer')
+    }
+  }
 
   for (const t of plan.prev.tables) {
     const rows = before[t.name] ?? []
@@ -402,13 +532,18 @@ export const model = (plan: Plan): Expected => {
       // A change of storage affinity: refused without a rebuild-data plan
       // (migrations/src/sqlite/rebuild_data.rs: "A diff that changes a
       // column's affinity therefore fails unless a rebuild-data plan says how
-      // to convert it"), with or without rows.
-      if (affinity(c.type) !== affinity(next.type)) {
+      // to convert it"), with or without rows. The reason it gives is the
+      // copy of the column's values ("silently reinterprets data"), so a
+      // column generated on either side, whose values are not copied, is not
+      // refused.
+      if (affinity(c.type) === affinity(next.type)) {
+        if (c.type !== next.type) events.push(affinity(c.type) === 'TEXT' ? 'respell a TEXT type' : 'change a type within its affinity')
+      } else if (c.generated || next.generated) events.push('change the affinity of a generated column')
+      else {
         events.push('change affinity')
         refusals.add('refused: affinity')
         continue
       }
-      if (c.type !== next.type) events.push(affinity(c.type) === 'TEXT' ? 'respell a TEXT type' : 'change a type within its affinity')
       if (c.notNull !== next.notNull) events.push(next.notNull ? 'set NOT NULL' : 'drop NOT NULL')
       if (!sameDefault(c, next)) events.push(isNow(next) ? 'set a non-constant default' : 'change a default')
       if (c.unique !== next.unique) events.push(next.unique ? 'add a unique constraint' : 'drop a unique constraint')

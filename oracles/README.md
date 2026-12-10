@@ -26,8 +26,8 @@ pnpm test
 
 - `pnpm exec tsx scripts/measure.ts <count> [seed] [push|migrate]`: the share
   of generated histories that break a law, by the kind of break.
-- `probes/run.sh probes/rename-drop.jsonl`: the probe of the bug in
-  RESULTS.md.
+- `probes/run.sh probes/<file>.jsonl`: the probes of the bugs in RESULTS.md
+  (`rename-drop`, `unapplied-answer`).
 - `pnpm exec tsx scripts/schemata-gaps.ts [--jobs 4]`: the gap check for the
   Rust code. It builds the harness with the `schemata` feature of `drizzle`
   (and of `drizzle-migrations`), which compiles every mutant of the SQLite push
