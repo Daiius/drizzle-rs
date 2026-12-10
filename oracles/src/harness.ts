@@ -32,6 +32,8 @@ export interface Answer {
   readonly schema?: Catalog
   /** Every row of every table after the change, ordered by id. */
   readonly rows?: Readonly<Record<string, ReadonlyArray<Row>>>
+  /** Every view after the change: its rows ordered by id, or `error: <message>` when reading it fails. */
+  readonly views?: Readonly<Record<string, ReadonlyArray<Row> | string>>
   /** The same change once more: its result, the migrations it applied (migrate), and whether it changed the schema (`PRAGMA schema_version`). */
   readonly again?: { readonly result: string; readonly applied?: ReadonlyArray<string> | 'up to date' | null; readonly schemaChanged: boolean } | null
   /** The schema of a new database made from `prev`, and from `cur` (or the result when that failed). */

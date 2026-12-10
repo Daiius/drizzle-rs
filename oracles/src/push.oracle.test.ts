@@ -89,8 +89,11 @@
  * A column may be unique, indexed, generated as `id * 2` (stored or virtual,
  * with no NOT NULL, default, constraint or index), or have a constant or
  * `CURRENT_TIMESTAMP` default (then not unique); a column that is generated
- * on either side keeps its type. No composite keys or indexes, partial
- * indexes, checks, views or rebuild-data plans. When a refusal and a broken
+ * on either side keeps its type. A view `v` over `a` selects `id` and one
+ * column, and a view `w` over `v` selects `id`; after the change the views
+ * are `cur`'s, and each gives the rows of the table it selects from. No
+ * composite keys or indexes, partial indexes, checks, other views or
+ * rebuild-data plans. When a refusal and a broken
  * constraint both apply, the refusal is expected, and when both refusals
  * apply, either. A schema built with `ColumnDef::primary_key()` instead of a
  * `PrimaryKey` entity never converges; the harness builds what
@@ -124,6 +127,7 @@ const checkConverge = (p: Plan, o: ReadonlyArray<Observation>, e: Expected): Ver
     differs('apply', LAW_CONVERGE, textAsOne(a?.schema), textAsOne(a?.createdCur), 'schema, against a new database pushed cur (TEXT types as one)') ??
     differs('apply', LAW_CONVERGE, a?.again?.result, 'ok', 'second push: result') ??
     differs('apply', LAW_CONVERGE, a?.again?.schemaChanged, false, 'second push: schema changed') ??
+    differs('apply', LAW_CONVERGE, Object.keys(a?.views ?? {}).sort(), p.cur.views.map((v) => v.name).sort(), 'views, against cur') ??
     pass
   )
 }
@@ -134,6 +138,7 @@ const checkKeep = (_p: Plan, o: ReadonlyArray<Observation>, e: Expected): Verdic
   return (
     differs('apply', LAW_KEEP, a?.setup, 'ok', 'the starting database was made') ??
     differs('apply', LAW_KEEP, a?.rows, e.rows, 'rows (a timestamp within the request as <now>)') ??
+    differs('apply', LAW_KEEP, a?.views, e.views, 'the rows of each view') ??
     pass
   )
 }
@@ -150,6 +155,7 @@ const checkFail = (p: Plan, o: ReadonlyArray<Observation>, e: Expected): Verdict
     differs('apply', LAW_FAIL, catalogStructure(a?.schema), structureOf(p.prev), 'tables, columns (NOT NULL, generated), unique constraints, indexes and foreign keys, against prev') ??
     differs('apply', LAW_FAIL, a?.schema, a?.createdPrev, 'schema, against a new database pushed prev') ??
     differs('apply', LAW_FAIL, a?.rows, e.rows, 'rows') ??
+    differs('apply', LAW_FAIL, a?.views, e.views, 'views and their rows, as before') ??
     pass
   )
 }
@@ -167,7 +173,7 @@ const checkFk = (p: Plan, o: ReadonlyArray<Observation>): Verdict => {
 // --- the properties ---
 
 const LIMITS =
-  'SQLite only; tables a (may be renamed c) and b, up to three columns of every storage affinity, each maybe unique, indexed, generated (id * 2) or with a constant or CURRENT_TIMESTAMP default; b.a_id maybe a foreign key to a (CASCADE or NO ACTION); renames answered through push_with, other new tables and columns answered "created", and maybe one more answer that cannot be applied (any kind of hint; push_with is never strict). No composite keys or indexes, partial indexes, checks, views or rebuild-data plans. Column order is not compared. How a change is applied (a rebuild where ALTER TABLE suffices) is not observed, only the state it leaves; nor are Plan.warnings. Rows never break a foreign key before the change: whether a change that rebuilds nothing must still check existing violations is undecided (Daiji Yamashita, 2026-12-10).'
+  'SQLite only; tables a (may be renamed c) and b, up to three columns of every storage affinity, each maybe unique, indexed, generated (id * 2) or with a constant or CURRENT_TIMESTAMP default; b.a_id maybe a foreign key to a (CASCADE or NO ACTION); renames answered through push_with, other new tables and columns answered "created", and maybe one more answer that cannot be applied (any kind of hint; push_with is never strict). Views: v over a (id and one column, followed through renames) and w over v, in either schema. No composite keys or indexes, partial indexes, checks, other views or rebuild-data plans. Column order is not compared. How a change is applied (a rebuild where ALTER TABLE suffices) is not observed, only the state it leaves; nor are Plan.warnings. Rows never break a foreign key before the change: whether a change that rebuilds nothing must still check existing violations is undecided (Daiji Yamashita, 2026-12-10).'
 
 oracleProperty({
   id: 'drizzle-push-converges',

@@ -98,6 +98,40 @@ push: {'a': ['x']} -> {'a': ['x']}, renames [['table a -> q']], rows {'a': [{'id
 migrate: {'a': ['x']} -> {'a': ['x']}, renames [['table a -> q']], rows {'a': [{'id': 1, 'x': 1}]}: ok, rows after {'a': [{'id': 1, 'x': 1}]}, data_loss [['q', None]]
 ```
 
+### Bug 3: a view over a view blocks every rebuild of its table
+
+Found after the grammar took in views (2026-12-10): `v` over `a`, and `w`
+over `v`. Any change that rebuilds `a` (a column made NOT NULL, a unique
+column added) fails, in push and in migrate:
+
+```text
+push: a(x, y) -> a(x, y NOT NULL), views v = SELECT id, x FROM a, w = SELECT id FROM v
+  result: error: Rusqlite error: error in view w: no such table: main.v
+  after:  as before (rolled back); every later push fails the same way
+```
+
+`plan_views` (migrations/src/sqlite/diff.rs) drops a view over a rebuilt
+table first and creates it again last, choosing the views whose definition
+names the table. `w` names only `v`, so it stays while `v` is gone, and
+SQLite checks every view when the rebuild renames the new table into place.
+No data is lost, but a user with nested views cannot push or migrate any
+change that rebuilds the table under them. A single view over the table
+works, as do views over a renamed table or column, a view whose column is
+dropped, and views added or dropped. The constructed history `a view over a
+view, over a rebuilt table` and the generated histories (seed 20261210: a
+unique column added under `v` and `w`) find it.
+
+drizzle-kit 1.0.0-rc.5 does worse: its SQLite rebuild (`recreate_table` in
+`dialects/sqlite`) is `CREATE TABLE __new_a`, `INSERT ... SELECT`, `DROP TABLE
+a`, `ALTER TABLE __new_a RENAME TO a`, and it orders the view statements after
+the rebuilds, without dropping the views over a rebuilt table first (in push
+it does not recreate a changed view at all). That sequence, replayed on
+SQLite 3.46.1, fails already with one view (`error in view v: no such table:
+main.a`), as it does with two. drizzle-rs handles one level since 5b09f317
+("fix(migrations): SQLite renames, views and drops that broke migrations");
+the second level is what it misses. drizzle-kit itself was not run: the
+statements were read from its build and replayed.
+
 ### PostgreSQL
 
 `probes/pg` (see its README) runs push cases on PostgreSQL 18, with

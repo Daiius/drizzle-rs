@@ -90,6 +90,7 @@ const checkConverge = (p: Plan, o: ReadonlyArray<Observation>, e: Expected): Ver
     differs('apply', LAW_CONVERGE, a?.again?.result, 'ok', 'second run: result') ??
     differs('apply', LAW_CONVERGE, a?.again?.applied, 'up to date', 'second run: MigrateOutcome::UpToDate') ??
     differs('apply', LAW_CONVERGE, a?.again?.schemaChanged, false, 'second run: schema changed') ??
+    differs('apply', LAW_CONVERGE, Object.keys(a?.views ?? {}).sort(), p.cur.views.map((v) => v.name).sort(), 'views, against cur') ??
     pass
   )
 }
@@ -100,6 +101,7 @@ const checkKeep = (_p: Plan, o: ReadonlyArray<Observation>, e: Expected): Verdic
   return (
     differs('apply', LAW_KEEP, a?.setup, 'ok', 'the starting database was made') ??
     differs('apply', LAW_KEEP, a?.rows, e.rows, 'rows (a timestamp within the request as <now>)') ??
+    differs('apply', LAW_KEEP, a?.views, e.views, 'the rows of each view') ??
     differs('apply', LAW_KEEP, sortedLoss(a?.dataLoss), e.dataLoss, 'the plan\'s data_loss, as a set') ??
     pass
   )
@@ -117,6 +119,7 @@ const checkFail = (p: Plan, o: ReadonlyArray<Observation>, e: Expected): Verdict
     differs('apply', LAW_FAIL, catalogStructure(a?.schema), structureOf(p.prev), 'tables, columns (NOT NULL, generated), unique constraints, indexes and foreign keys, against prev') ??
     differs('apply', LAW_FAIL, a?.schema, a?.createdPrev, 'schema, against a new database migrated to prev') ??
     differs('apply', LAW_FAIL, a?.rows, e.rows, 'rows') ??
+    differs('apply', LAW_FAIL, a?.views, e.views, 'views and their rows, as before') ??
     differs('apply', LAW_FAIL, a?.tracking, [{ name: '0000_prev', applied: true }], 'tracking table') ??
     pass
   )
@@ -135,7 +138,7 @@ const checkFk = (p: Plan, o: ReadonlyArray<Observation>): Verdict => {
 // --- the properties ---
 
 const LIMITS =
-  'SQLite only; the grammar of the push oracle (tables a, maybe renamed c, and b; three columns of every affinity, maybe unique, indexed, generated or with a CURRENT_TIMESTAMP default; b.a_id maybe a foreign key with CASCADE or NO ACTION). The first migration is diff from nothing to prev, the second diff_with from prev to cur with the rename answers, maybe one more that cannot be applied, and maybe strict_renames. Column order is not compared. How a change is applied (a rebuild where ALTER TABLE suffices) is not observed, only the state it leaves; nor are Plan.warnings. Rows never break a foreign key before the change: whether a change that rebuilds nothing must still check existing violations is undecided (Daiji Yamashita, 2026-12-10).'
+  'SQLite only; the grammar of the push oracle (tables a, maybe renamed c, and b; three columns of every affinity, maybe unique, indexed, generated or with a CURRENT_TIMESTAMP default; b.a_id maybe a foreign key with CASCADE or NO ACTION; views v over a and w over v). The first migration is diff from nothing to prev, the second diff_with from prev to cur with the rename answers, maybe one more that cannot be applied, and maybe strict_renames. Column order is not compared. How a change is applied (a rebuild where ALTER TABLE suffices) is not observed, only the state it leaves; nor are Plan.warnings. Rows never break a foreign key before the change: whether a change that rebuilds nothing must still check existing violations is undecided (Daiji Yamashita, 2026-12-10).'
 
 oracleProperty({
   id: 'drizzle-migrate-converges',

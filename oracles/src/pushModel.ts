@@ -97,6 +97,19 @@ export interface History {
   readonly extra: ExtraKind | null
   /** migrate only: `DiffOptions::strict_renames`. */
   readonly strict: boolean
+  /** The views over `a` (see `ViewsGen`). */
+  readonly views: ViewsGen
+}
+
+/**
+ * Views over `a`, in each schema that has `a`: `v` selects `id` and the
+ * column in one slot (followed through a column rename; `id` alone when the
+ * schema lacks the column), and `w`, a view over the view, selects `id` from
+ * `v` (only with `v`).
+ */
+export interface ViewsGen {
+  readonly v: { readonly prev: boolean; readonly cur: boolean; readonly slot: Slot }
+  readonly w: { readonly prev: boolean; readonly cur: boolean }
 }
 
 /**
@@ -173,6 +186,16 @@ export const historyArb: fc.Arbitrary<History> = fc.record({
   rows: fc.record({ a: rowsArb, b: rowsArb }),
   extra: fc.oneof({ weight: 4, arbitrary: fc.constant(null) }, { weight: 1, arbitrary: fc.constantFrom(...EXTRA_KINDS) }),
   strict: fc.boolean(),
+  views: fc.oneof(
+    { weight: 2, arbitrary: fc.constant<ViewsGen>({ v: { prev: false, cur: false, slot: 'x' }, w: { prev: false, cur: false } }) },
+    {
+      weight: 1,
+      arbitrary: fc.record({
+        v: fc.record({ prev: fc.boolean(), cur: fc.boolean(), slot: fc.constantFrom(...SLOTS) }),
+        w: fc.record({ prev: fc.boolean(), cur: fc.boolean() }),
+      }),
+    },
+  ),
 })
 
 // --- the plan (the harness's request) ---
@@ -197,8 +220,16 @@ export interface Table {
   readonly fk: { readonly table: string; readonly onDelete: OnDelete } | null
   readonly columns: ReadonlyArray<Column>
 }
+/** A view: its name and `SELECT` (the harness reads these two), and what it selects, for the model. */
+export interface View {
+  readonly name: string
+  readonly definition: string
+  readonly over: string
+  readonly column: string | null
+}
 export interface Schema {
   readonly tables: ReadonlyArray<Table>
+  readonly views: ReadonlyArray<View>
 }
 export type ExtraHint =
   | { readonly kind: 'table' | 'tableIn' | 'enum' | 'schema'; readonly from: string; readonly to: string }
@@ -260,8 +291,24 @@ const renamesA = (h: History) => h.renameA && present(h, 'a', 'prev') && present
 
 const curName = (h: History, t: TableName) => (t === 'a' && renamesA(h) ? RENAMED_A : t)
 
-const prevSchema = (h: History): Schema => ({
-  tables: TABLES.filter((t) => present(h, t, 'prev')).map((t) => ({
+/** The views of a schema (see `ViewsGen`), `a` by its name there and the slot's column by its name there. */
+const viewsOf = (h: History, side: 'prev' | 'cur', tables: ReadonlyArray<Table>): View[] => {
+  if (!h.views.v[side] || !present(h, 'a', side)) return []
+  const a = tables.find((t) => t.name === (side === 'cur' ? curName(h, 'a') : 'a'))
+  if (!a) return []
+  const r = side === 'cur' ? columnRename(h, 'a') : null
+  const name = r && r[0] === h.views.v.slot ? r[1] : h.views.v.slot
+  const column = a.columns.some((c) => c.name === name) ? name : null
+  const v: View = { name: 'v', definition: `SELECT id${column ? `, ${column}` : ''} FROM ${a.name}`, over: a.name, column }
+  return h.views.w[side] ? [v, { name: 'w', definition: 'SELECT id FROM v', over: 'v', column: null }] : [v]
+}
+
+const prevSchema = (h: History): Schema => {
+  const tables = prevTables(h)
+  return { tables, views: viewsOf(h, 'prev', tables) }
+}
+
+const prevTables = (h: History): Table[] => TABLES.filter((t) => present(h, t, 'prev')).map((t) => ({
     name: t,
     link: t === 'b',
     fk: t === 'b' && h.fk.prev ? { table: 'a', onDelete: h.fk.prev } : null,
@@ -269,12 +316,16 @@ const prevSchema = (h: History): Schema => ({
       const p = h.tables[t].cols[s].prev
       return p ? [column(s, norm(p))] : []
     }),
-  })),
-})
+  }))
 
 /** `cur`: a renamed column takes its slot's new declaration, or keeps the old one when the slot says `drop`. */
-const curSchema = (h: History): Schema => ({
-  tables: TABLES.filter((t) => present(h, t, 'cur')).map((t) => {
+const curSchema = (h: History): Schema => {
+  const tables = curTables(h)
+  return { tables, views: viewsOf(h, 'cur', tables) }
+}
+
+const curTables = (h: History): Table[] =>
+  TABLES.filter((t) => present(h, t, 'cur')).map((t) => {
     const r = columnRename(h, t)
     const cols = h.tables[t].cols
     return {
@@ -290,8 +341,7 @@ const curSchema = (h: History): Schema => ({
         return [column(s, norm(spec))]
       }),
     }
-  }),
-})
+  })
 
 /**
  * The plan: the two schemas, the renames, and the rows rendered for `prev`,
@@ -417,6 +467,16 @@ export interface Expected {
   readonly dataLoss: ReadonlyArray<readonly [string, string | null]>
   /** What the history does, for reach. */
   readonly events: ReadonlyArray<string>
+  /** The rows of each view after the change: those of `cur`'s views on success, of `prev`'s on failure. */
+  readonly views: Readonly<Record<string, ReadonlyArray<Row>>>
+}
+
+/** The rows a schema's views give over the tables' rows (see `ViewsGen`). */
+const viewRows = (s: Schema, rows: Readonly<Record<string, ReadonlyArray<Row>>>): Record<string, ReadonlyArray<Row>> => {
+  const out: Record<string, ReadonlyArray<Row>> = {}
+  for (const v of s.views)
+    out[v.name] = (out[v.over] ?? rows[v.over] ?? []).map((r) => (v.column ? { id: r.id, [v.column]: r[v.column] } : { id: r.id }))
+  return out
 }
 
 const find = (s: Schema, t: string) => s.tables.find((x) => x.name === t)
@@ -647,10 +707,31 @@ export const model = (plan: Plan): Expected => {
   // so either is allowed. A refusal stops the change before any statement
   // runs, so it wins over a constraint.
   const allowed: ReadonlyArray<Result> = refusals.size > 0 ? [...refusals] : violates ? ['error'] : ['ok']
+  for (const e of viewEvents(plan)) events.push(e)
   if (allowed[0] === 'ok' && !events.some((v) => v !== 'apply with foreign keys off')) events.push('no change')
   const sortedLoss = [...dataLoss].sort((x, y) => JSON.stringify(x).localeCompare(JSON.stringify(y)))
-  if (allowed[0] !== 'ok') return { allowed, rows: before, dataLoss: sortedLoss, events: [...events, `fails: ${allowed.join(' or ')}`] }
-  return { allowed, rows, dataLoss: sortedLoss, events }
+  if (allowed[0] !== 'ok')
+    return { allowed, rows: before, dataLoss: sortedLoss, events: [...events, `fails: ${allowed.join(' or ')}`], views: viewRows(plan.prev, before) }
+  return { allowed, rows, dataLoss: sortedLoss, events, views: viewRows(plan.cur, rows) }
+}
+
+/** What a history does with its views, for reach. */
+const viewEvents = (plan: Plan): string[] => {
+  const out: string[] = []
+  const was = (n: string) => plan.prev.views.find((v) => v.name === n)
+  const is = (n: string) => plan.cur.views.find((v) => v.name === n)
+  const v0 = was('v')
+  const v1 = is('v')
+  if (v0 && v1) {
+    out.push('keep a view over a table')
+    if (v0.over !== v1.over) out.push('keep a view over a renamed table')
+    if (v0.column && v1.column && v0.column !== v1.column) out.push('keep a view over a renamed column')
+    if (v0.column && !v1.column) out.push('keep a view whose column is dropped')
+  }
+  if (!v0 && v1) out.push('add a view')
+  if (v0 && !v1) out.push('drop a view')
+  if (was('w') && is('w')) out.push('keep a view over a view')
+  return out
 }
 
 /** A timestamp as `CURRENT_TIMESTAMP` gives it (UTC, `YYYY-MM-DD HH:MM:SS`). */

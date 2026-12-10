@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use drizzle_migrations::schema::Snapshot;
 use drizzle_migrations::sqlite::ddl::{
     ColumnDef, ForeignKeyDef, IndexColumnDef, IndexDef, PrimaryKeyDef, ReferentialAction, TableDef,
-    UniqueConstraintDef,
+    UniqueConstraintDef, View,
 };
 use drizzle_migrations::sqlite::{SQLiteDDL, SQLiteSnapshot};
 use drizzle_migrations::{
@@ -87,6 +87,16 @@ struct Table {
 #[derive(Deserialize)]
 struct Schema {
     tables: Vec<Table>,
+    /// Views by name and `SELECT` (the part after `AS`), as `#[SQLiteView]`
+    /// gives them to the snapshot.
+    #[serde(default)]
+    views: Vec<ViewSpec>,
+}
+
+#[derive(Deserialize)]
+struct ViewSpec {
+    name: String,
+    definition: String,
 }
 
 /// The rename answers: tables `[from, to]`, columns `[table, from, to]`
@@ -259,6 +269,11 @@ fn ddl(schema: &Schema) -> SQLiteDDL {
                 .columns(&PK_COLS)
                 .into_primary_key(),
         );
+    }
+    for v in &schema.views {
+        let mut view = View::new(v.name.clone());
+        view.definition = Some(v.definition.clone().into());
+        d.views.push(view);
     }
     d
 }
@@ -592,6 +607,44 @@ fn rows_of(conn: &rusqlite::Connection) -> Value {
     Value::Object(out)
 }
 
+/// Every view, by name: its rows ordered by id, or the error SQLite gives for
+/// it (a view whose table or column is gone fails only when read).
+fn views_of(conn: &rusqlite::Connection) -> Value {
+    let names: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut out = Map::new();
+    for v in names {
+        let read = (|| -> rusqlite::Result<Value> {
+            let mut st = conn.prepare(&format!("SELECT * FROM \"{v}\" ORDER BY id"))?;
+            let cols: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
+            let rows = st
+                .query_map([], |r| {
+                    let mut o = Map::new();
+                    for (i, c) in cols.iter().enumerate() {
+                        let v = match r.get_ref(i)? {
+                            rusqlite::types::ValueRef::Null => Value::Null,
+                            rusqlite::types::ValueRef::Integer(n) => json!(n),
+                            rusqlite::types::ValueRef::Real(f) => json!(f),
+                            rusqlite::types::ValueRef::Text(s) => json!(String::from_utf8_lossy(s)),
+                            rusqlite::types::ValueRef::Blob(b) => json!(format!("blob {b:?}")),
+                        };
+                        o.insert(c.clone(), v);
+                    }
+                    Ok(Value::Object(o))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(Value::Array(rows))
+        })();
+        out.insert(v, read.unwrap_or_else(|e| json!(format!("error: {e}"))));
+    }
+    Value::Object(out)
+}
+
 /// The tracking table's rows: each migration's name and whether it finished.
 fn tracking_of(conn: &rusqlite::Connection) -> Value {
     let exists: bool = conn
@@ -663,6 +716,7 @@ fn run(req: &Request) -> Value {
     let fk_after = f.fk();
     let schema = schema_of(&f.conn);
     let rows = rows_of(&f.conn);
+    let views = views_of(&f.conn);
     let before = schema_version(&f.conn);
     let again = push(&f.db, &req.cur);
     let changed = schema_version(&f.conn) != before;
@@ -673,6 +727,7 @@ fn run(req: &Request) -> Value {
         "fkAfter": fk_after,
         "schema": schema,
         "rows": rows,
+        "views": views,
         "again": { "result": again, "schemaChanged": changed },
         "createdPrev": created(&req.prev),
         "createdCur": created(&req.cur),
@@ -755,6 +810,7 @@ fn run_migrate(req: &Request) -> Value {
     let fk_after = f.fk();
     let schema = schema_of(&f.conn);
     let rows = rows_of(&f.conn);
+    let views = views_of(&f.conn);
     let tracking = tracking_of(&f.conn);
     let again = migrations.map(|ms| {
         let before = schema_version(&f.conn);
@@ -771,6 +827,7 @@ fn run_migrate(req: &Request) -> Value {
         "fkAfter": fk_after,
         "schema": schema,
         "rows": rows,
+        "views": views,
         "tracking": tracking,
         "again": again,
         "createdPrev": migrated(&req.prev),

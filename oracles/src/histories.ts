@@ -3,7 +3,7 @@
 
 import type { Observation } from '@tanstack/oracles'
 import { run, type Answer } from './harness'
-import { EXTRA_KINDS, historyArb, normalizeNow, type ColType, type Expected, type History, type Plan, type RowGen, type Slot, type SlotGen, type Spec, type TableGen } from './pushModel'
+import { EXTRA_KINDS, historyArb, normalizeNow, type ColType, type Expected, type History, type Plan, type RowGen, type Slot, type SlotGen, type Spec, type TableGen, type ViewsGen } from './pushModel'
 
 /**
  * Runs the plan and observes the answer. A `CURRENT_TIMESTAMP` value taken
@@ -12,7 +12,7 @@ import { EXTRA_KINDS, historyArb, normalizeNow, type ColType, type Expected, typ
  */
 export const driver = async (plan: Plan, observe: (checkpoint: string, value: unknown) => void) => {
   const { sentAt, answeredAt, ...a } = await run(plan)
-  observe('apply', { ...a, rows: normalizeNow(a.rows, sentAt ?? 0, answeredAt ?? 0) })
+  observe('apply', { ...a, rows: normalizeNow(a.rows, sentAt ?? 0, answeredAt ?? 0), views: normalizeNow(a.views, sentAt ?? 0, answeredAt ?? 0) })
 }
 
 export const answer = (o: ReadonlyArray<Observation>) => o.find((x) => x.checkpoint === 'apply')?.value as Answer | undefined
@@ -58,12 +58,16 @@ const table = (prev: boolean, cur: boolean, cols: Partial<TableGen['cols']> = {}
 })
 const row = (id: number, v: Partial<RowGen['v']> = {}, ref = 0): RowGen => ({ id, v: { x: null, y: null, z: null, ...v }, ref })
 const none: TableGen = table(false, false)
+const noViews: ViewsGen = { v: { prev: false, cur: false, slot: 'x' }, w: { prev: false, cur: false } }
+/** `v` over `a` selecting `slot` in both schemas, and `w` over `v` in both when `nested`. */
+const views = (slot: Slot, nested: boolean): ViewsGen => ({ v: { prev: true, cur: true, slot }, w: { prev: nested, cur: nested } })
 const history = (h: Pick<History, 'tables' | 'rows'> & Partial<History>): History => ({
   fk: { prev: null, cur: null },
   renameA: false,
   fkOn: true,
   extra: null,
   strict: false,
+  views: noViews,
   ...h,
 })
 const keyed = { prev: 'cascade', cur: 'cascade' } as const
@@ -341,6 +345,62 @@ export const constructed: Array<{ name: string; enters: string[]; build: (h: His
           b: none,
         },
         rows: { a: [row(1, { x: 2 }), row(2)], b: [] },
+      }),
+  },
+  {
+    // A view over a view: the view over `a` is dropped and created again
+    // around `a`'s rebuild, and the one over it must be too.
+    name: 'a view over a view, over a rebuilt table',
+    enters: ['keep a view over a view'],
+    build: () =>
+      history({
+        tables: {
+          a: table(true, true, { x: { prev: spec('integer'), cur: 'same' }, y: { prev: spec('integer'), cur: spec('integer', { notNull: true }) } }),
+          b: none,
+        },
+        rows: { a: [row(1, { x: 1, y: 2 })], b: [] },
+        views: views('x', true),
+      }),
+  },
+  {
+    name: 'a view over a renamed table and column',
+    enters: ['keep a view over a renamed table', 'keep a view over a renamed column'],
+    build: () =>
+      history({
+        renameA: true,
+        tables: { a: table(true, true, { x: { prev: spec('integer'), cur: 'same' }, y: { prev: spec('text'), cur: 'same' } }, ['x', 'z']), b: none },
+        rows: { a: [row(1, { x: 1, y: 2 })], b: [] },
+        views: views('x', false),
+      }),
+  },
+  {
+    name: 'a view whose column is dropped, and views added and dropped',
+    enters: ['keep a view whose column is dropped', 'keep a view over a table'],
+    build: () =>
+      history({
+        tables: { a: table(true, true, { x: { prev: spec('integer'), cur: 'same' }, y: { prev: spec('text'), cur: 'drop' } }), b: none },
+        rows: { a: [row(1, { x: 1 })], b: [] },
+        views: views('y', false),
+      }),
+  },
+  {
+    name: 'add a view',
+    enters: ['add a view'],
+    build: () =>
+      history({
+        tables: { a: table(true, true, { x: { prev: spec('integer'), cur: 'same' } }), b: none },
+        rows: { a: [row(1, { x: 1 })], b: [] },
+        views: { v: { prev: false, cur: true, slot: 'x' }, w: { prev: false, cur: true } },
+      }),
+  },
+  {
+    name: 'drop a view',
+    enters: ['drop a view'],
+    build: () =>
+      history({
+        tables: { a: table(true, true, { x: { prev: spec('integer'), cur: 'same' } }), b: none },
+        rows: { a: [row(1, { x: 1 })], b: [] },
+        views: { v: { prev: true, cur: false, slot: 'x' }, w: { prev: true, cur: false } },
       }),
   },
   {
