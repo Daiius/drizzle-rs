@@ -191,6 +191,45 @@ limits: how a change is applied is not observed, only the state it leaves;
 `Plan.warnings` are not observed; whether a change that rebuilds nothing
 must check foreign-key violations already in the database is left undecided.
 
+## Against drizzle-rs's own tests
+
+`scripts/upstream-gaps.ts` runs the same build's mutants (364, after the
+query oracle added `returning`) on `cargo test --workspace --exclude
+bench-runner --features "rusqlite,uuid,schemata"`, and compares what each side
+kills. The oracle side is the gap check's run of all tests.
+
+| | upstream tests kill | upstream tests miss |
+|---|---|---|
+| oracles kill | 174 | 41 |
+| oracles: gap | 24 | 28 |
+| oracles: not reached or not infected | 44 | 53 |
+
+The 68 that only the upstream tests kill, by why the oracles miss them:
+
+| Why | Mutants | Where (the upstream test that kills) |
+|---|---|---|
+| A shape the grammar has, yet the mutant survives | 14 | `collect_tables_to_recreate` (9), `compute_migration_with_inference` (5): a column added with a non-constant default (`new_column_with_non_constant_default_rebuilds_the_table`), or a unique, primary-key or generated column added to a table (`sqlite_column_alterations`) |
+| Rebuild data plans (typed data for a rebuild) | 17 | `apply_rebuild_data_plan` (14), `require_affinities` (3) |
+| Views | 13 | `apply_sqlite_rename_hints` (11), `compute_migration_with_inference` (2) |
+| `SELECT *` over joins, derived tables and set operations | 7 | `core::sql` (the query oracle covers `RETURNING` only) |
+| A partial index's predicate changes | 5 | `append_index_stmts` |
+| STRICT tables, and a rebuild after an inferred table rename | 4 | `collect_tables_to_recreate` |
+| Inferred renames (off in `diff_with`) | 3 | `compute_migration_with_inference` |
+| Execution edges: unbalanced `foreign_keys` pragmas, an unsupported executor | 2 | `Migration::sqlite_execution` |
+| Not observed by decision: the statements, `Plan.warnings` | 3 | `apply_sqlite_column_rename` (2, the SQL `push_explain` shows), `compute_migration_with_inference` (1) |
+
+The first row is the one to look at first: the grammar makes these columns
+(`default: 'now'`, `add a unique column to rows`), so either the mutant leaves
+the same end state, or a law does not look where it differs. The other rows
+are features outside the grammar.
+
+One mutant (75694821801987, `while !pending.is_empty()` to `while
+pending.is_empty()` in `append_drop_table_stmts`) loops pushing a warning when
+no table is dropped. The oracles stop it by the work budget; the upstream tests
+set none, and with no memory cap it took the host's memory and swap within the
+time limit. `upstream-gaps.ts` runs each test binary under a memory cap, and
+reports it as `killed (memory)`.
+
 ## Measurement fixes made on the way
 
 - The target schema was a new database made by the code under test, so a
