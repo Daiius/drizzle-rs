@@ -22,3 +22,8 @@ schemata = { path = "../schemata", optional = true }
 schemata = ["dep:schemata", "drizzle/schemata"]
 
 [workspace]
+
+# Line numbers only: full debug info made each build several GB, and nothing
+# here reads it. Overflow checks stay on (the dev profile keeps them).
+[profile.dev]
+debug = "line-tables-only"

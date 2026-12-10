@@ -20,7 +20,7 @@
 // nothing.
 
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdirSync, readFileSync, readdirSync, existsSync, writeFileSync, utimesSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, existsSync, writeFileSync, utimesSync, rmSync } from 'node:fs'
 import { availableParallelism, setPriority } from 'node:os'
 import path from 'node:path'
 import { createVitest, type Vitest } from 'vitest/node'
@@ -104,7 +104,9 @@ const buildHarness = () => {
   const build = spawnSync(
     'cargo',
     ['build', '-q', '--features', 'schemata', '--manifest-path', 'harness/Cargo.toml', '--target-dir', TARGET],
-    { cwd: ROOT, env: { ...process.env, SCHEMATA_TABLE_DIR: TABLE }, stdio: 'inherit' },
+    // No incremental cache: it is as large as the build and is not reused
+    // across instrumented builds.
+    { cwd: ROOT, env: { ...process.env, SCHEMATA_TABLE_DIR: TABLE, CARGO_INCREMENTAL: '0' }, stdio: 'inherit' },
   )
   if (build.status !== 0) process.exit(2)
 }
@@ -400,5 +402,10 @@ writeFileSync(path.join(out, 'results.json'), JSON.stringify(results, null, 2))
 await Promise.all(idle.map((r) => r.vitest.close()))
 console.log(summary.split('\n').slice(0, 3).join('\n'))
 console.log(`schemata: report ${path.join(out, 'summary.md')}`)
+// Keep the newest runs only; a run worth keeping goes elsewhere (for
+// example harness/target/schemata-build/reference/).
+const KEEP = 5
+const runs = readdirSync(path.join(TARGET, 'runs')).sort().reverse()
+for (const old of runs.slice(KEEP)) rmSync(path.join(TARGET, 'runs', old), { recursive: true, force: true })
 console.log('schemata: done')
 process.exit(0)
