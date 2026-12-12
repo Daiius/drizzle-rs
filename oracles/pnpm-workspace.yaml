@@ -1,0 +1,8 @@
+# TanStack Oracles is followed at its latest release, so it skips the wait that
+# pnpm's minimumReleaseAge puts on every other package.
+minimumReleaseAgeExclude:
+  - "@tanstack/oracles"
+  - "@tanstack/eslint-plugin-oracles"
+# esbuild works from its prebuilt binary; its postinstall is not needed.
+allowBuilds:
+  esbuild: false
