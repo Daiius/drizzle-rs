@@ -1,24 +1,51 @@
 /**
- * This oracle owns how a statement reads back the rows of a SQLite table
- * whose columns lie in the database in another order than the struct
- * declares them, as after a column is added with `ALTER TABLE ADD` (it goes
- * last) and declared in the middle. The owned code is Rust: the SELECT and
- * RETURNING clauses of the SQLite query builder (`sqlite/src/helpers.rs`,
- * `sqlite/src/builder/*.rs`), the rendering of a whole-row target
- * (`core/src/sql/mod.rs`) and the row decoding. `src/harness.ts` sends the
- * request to the harness (`harness/src/query.rs`), which creates the table
- * with plain SQL in the history's order, runs the statement through drizzle,
- * and reads the table back with plain SQL.
+ * This oracle owns how a statement reads its rows back when the columns of a
+ * table lie in the database in another order than the struct declares them,
+ * as after a column is added with `ALTER TABLE ADD` (it goes last) and
+ * declared in the middle. The owned code is Rust: the SELECT, DISTINCT ON and
+ * RETURNING clauses of the SQLite and PostgreSQL query builders
+ * (`sqlite/src`, `postgres/src`), the column lists they write
+ * (`core/src/helpers.rs`, `core/src/sql/mod.rs`), and the row decoding.
+ * `owns` names the bridge only because it must name a TypeScript file.
  *
- * Model: the rows the statement reads, and the rows the table then holds,
- * each by column name (see `src/queryModel.ts`). Rows are compared in id
- * order: neither SELECT nor RETURNING promises an order.
+ * ```ts
+ * db.select(()).from(items) // → each row, with every value under its own column's field, whatever the order of the columns in the database
+ * db.select((n, m, a)).from(items) // → the values of those columns, in that order
+ * db.select(()).from(items).left_join(tags) // → each row of items with its row of tags, or None where no tag matches
+ * db.insert(items).values([row]).returning(()) // → the row inserted; the table then holds it
+ * db.update(items).set(u).where(id).returning(()) // → the rows changed, as changed; the table then holds them so
+ * db.delete(items).where(id).returning(()) // → the rows removed; the table then holds the others
+ * ```
+ *
+ * Rows are decoded by position, so a statement that leaves the list of
+ * columns to the database (`SELECT *`, `RETURNING *`) reads values under the
+ * wrong fields as soon as the two orders differ.
+ *
+ * For every order of the columns of two tables, the rows they hold, and one
+ * statement of the grammar (`src/queryModel.ts`), the statement succeeds,
+ * reads the rows the model gives, and leaves the table holding the rows the
+ * model gives (law "a statement reads each column under its own field": the
+ * docs of `returning`, and decision by Daiji Yamashita (GitHub Daiius),
+ * 2026-12-10).
+ *
+ * The model works on rows by column name and never on positions: that is why
+ * it predicts the result without the order of the columns, which production
+ * must not let through. The driver sends the request to the harness
+ * (`harness/src/query.rs`, `harness/src/pg_query.rs`), which creates the
+ * tables with plain SQL in the history's order, runs the statement through
+ * drizzle, and reads the table back with plain SQL that names its columns.
+ * Rows are compared in a fixed order: neither SELECT nor RETURNING promises
+ * one.
+ *
+ * Limits. One law on two dialects, each registered by a test file of its own
+ * (`query.oracle.test.ts`, `pgQuery.oracle.test.ts`); the shapes and the
+ * targets are the ones `DIALECT_SHAPES` lists. No views, CTEs, nested derived
+ * tables, or joins of more than two sources.
  */
 
 import { differs, oracleProperty, pass, type Observation, type Verdict } from '@tanstack/oracles'
 import { send } from './harness'
 import { canonicalRows, COLUMNS, DIALECT_SHAPES, historyArbOf, model, resolveOf, TARGETS, type ColumnName, type Dialect, type Expected, type History, type Item, type Plan, type ReadRow, type Shape, type Target } from './queryModel'
-
 
 interface QueryAnswer {
   readonly result?: string
@@ -66,85 +93,88 @@ const statement = (kind: History['statement']['kind'], id = 2): History['stateme
   n: 0,
 })
 const KINDS: ReadonlyArray<History['statement']['kind']> = ['select', 'insert', 'update', 'delete']
+
 export const defineQueryOracle = (dialect: Dialect) => {
-const constructed: Array<{ name: string; enters: string[]; build: () => History }> = [
-  ...KINDS.flatMap((kind) =>
-    TARGETS.map((target: Target) => ({
-      name: `${kind} through ${target}, columns in another order`,
-      enters: [`${kind} through ${target}`, 'columns in another order'],
-      build: (): History => ({ order: REORDERED, count: 2, items: ITEMS, statement: statement(kind), target, ...TAGGED, shape: 'plain' }),
-    })),
-  ),
-  ...(Object.entries(DIALECT_SHAPES[dialect]) as Array<[Shape, ReadonlyArray<Target>]>)
-    .filter(([shape]) => shape !== 'plain')
-    .flatMap(([shape, targets]) =>
-      targets.map((target) => ({
-        name: `select ${shape} through ${target}, columns in another order`,
-        enters: [`select ${shape} through ${target}`, 'columns in another order'],
-        build: (): History => ({ order: REORDERED, count: 2, items: ITEMS, statement: statement('select'), target, ...TAGGED, shape }),
+  const constructed: Array<{ name: string; enters: string[]; build: () => History }> = [
+    ...KINDS.flatMap((kind) =>
+      TARGETS.map((target: Target) => ({
+        name: `${kind} through ${target}, columns in another order`,
+        enters: [`${kind} through ${target}`, 'columns in another order'],
+        build: (): History => ({ order: REORDERED, count: 2, items: ITEMS, statement: statement(kind), target, ...TAGGED, shape: 'plain' }),
       })),
     ),
-  {
-    name: 'insert through unit, columns in their declared order',
-    enters: ['insert through unit', 'columns in their declared order'],
-    build: () => ({ order: COLUMNS, count: 2, items: ITEMS, statement: statement('insert'), target: 'unit', ...TAGGED, shape: 'plain' }),
-  },
-  {
-    name: 'delete a row that is not there',
-    enters: ['delete through unit', 'no row read'],
-    build: () => ({ order: REORDERED, count: 2, items: ITEMS, statement: statement('delete', 4), target: 'unit', ...TAGGED, shape: 'plain' }),
-  },
-]
-const STATES = [...new Set(constructed.flatMap((c) => c.enters))]
-
-// --- check ---
-
-const LAW = 'a statement reads each column under its own field'
-
-const check = (_p: Plan, o: ReadonlyArray<Observation>, e: Expected): Verdict => {
-  const a = answer(o)
-  return (
-    differs('run', LAW, a?.setup, undefined, 'the harness answered') ??
-    differs('run', LAW, a?.result, 'ok', 'result') ??
-    differs('run', LAW, a?.rows, e.read, 'the rows the statement read, in a fixed order') ??
-    differs('run', LAW, a?.stored, e.stored, 'the rows the table holds afterwards, in id order') ??
-    pass
-  )
-}
-
-oracleProperty({
-  id: dialect === 'sqlite' ? 'drizzle-query-reads-by-column' : 'drizzle-pg-query-reads-by-column',
-  owns: ['src/harness.ts'],
-  law: {
-    statement:
-      'For every order of the columns of two tables in the database, rows they hold, and select (from the table, through an alias, joined inner or left to the other table, joined to itself, from a derived table of every column, or a UNION ALL), insert, update or delete that reads through (), the table, the tuple of every column, a tuple of some columns in another order, or a FromRow struct of some columns, the statement succeeds, reads each row with the value of each column under that column\'s field (a select the rows its shape gives, a joined row as both tables\' rows, a left join\'s unmatched row with none; an insert the row inserted, an update the rows changed, as changed, a delete the rows removed), and leaves the table holding the rows it wrote.',
-    authority:
-      'the returning docs (sqlite/src/builder/insert.rs, update.rs, delete.rs): "Pass one column or expression, a tuple, or `()` for every column", "The row type is inferred like a SELECT\'s"; a table as the target is `SelectStar`, every column, as `()` is (procmacros/src/sqlite/table/alias.rs, `IntoSelectTarget`), and so are an aliased table and a derived table\'s fields; a join through `()` reads each table\'s row, `Option` on the nullable side of a left join (tests/sqlite/joins.rs); a FromRow struct reads the columns its fields name (`#[column(Table::col)]`); decision by Daiji Yamashita (GitHub Daiius), 2026-12-10, after a report that `.returning(())` read values out of place once a column was added',
-    limits:
-      (dialect === 'sqlite'
-        ? 'SQLite (rusqlite) only; two tables, `items (id INTEGER PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, n INTEGER NOT NULL, m TEXT)` and `tags (id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL, label TEXT NOT NULL)`, made'
-        : 'PostgreSQL (postgres-sync) only, the database DRIZZLE_ORACLE_PG_URL names (skipped without it); two tables, `items (id BIGINT PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, n BIGINT NOT NULL, m TEXT)` and `tags (id BIGINT PRIMARY KEY, item_id BIGINT NOT NULL, label TEXT NOT NULL)`, made') +
-      ' with plain SQL in any column order, up to three rows each; one statement, its WHERE on id; joins on `tags.item_id = items.id` or on the id; one derived table of every column; one UNION ALL; on PostgreSQL, one DISTINCT ON (n) ordered by n and id. The shapes read through the targets that compile for them (`DIALECT_SHAPES`). Row order is not compared. No views, CTEs, nested derived tables, or joins of more than two sources.',
-  },
-  histories: { arbitrary: historyArbOf(dialect), states: STATES, runs: 50, fixedSeeds: [20261210], constructed },
-  resolve: resolveOf(dialect),
-  model,
-  reached: (_p: Plan, _t: ReadonlyArray<Observation>, e: Expected) => new Set(e.events.filter((v) => STATES.includes(v))),
-  driver,
-  check,
-  calibrations: [
+    ...(Object.entries(DIALECT_SHAPES[dialect]) as Array<[Shape, ReadonlyArray<Target>]>)
+      .filter(([shape]) => shape !== 'plain')
+      .flatMap(([shape, targets]) =>
+        targets.map((target) => ({
+          name: `select ${shape} through ${target}, columns in another order`,
+          enters: [`select ${shape} through ${target}`, 'columns in another order'],
+          build: (): History => ({ order: REORDERED, count: 2, items: ITEMS, statement: statement('select'), target, ...TAGGED, shape }),
+        })),
+      ),
     {
-      name: 'a value read under the field of another column',
-      law: LAW,
-      history: { constructed: 'select through tuple, columns in another order' },
-      corrupt: corrupt((a) => ({ ...a, rows: a.rows?.map((r) => ({ ...r, a: r.b, b: r.a })) })),
+      name: 'insert through unit, columns in their declared order',
+      enters: ['insert through unit', 'columns in their declared order'],
+      build: () => ({ order: COLUMNS, count: 2, items: ITEMS, statement: statement('insert'), target: 'unit', ...TAGGED, shape: 'plain' }),
     },
     {
-      name: 'the inserted row missing from the table',
-      law: LAW,
-      history: { constructed: 'insert through tuple, columns in another order' },
-      corrupt: corrupt((a) => ({ ...a, stored: a.stored?.filter((r) => r.id !== 4) })),
+      name: 'delete a row that is not there',
+      enters: ['delete through unit', 'no row read'],
+      build: () => ({ order: REORDERED, count: 2, items: ITEMS, statement: statement('delete', 4), target: 'unit', ...TAGGED, shape: 'plain' }),
     },
-  ],
-})
+  ]
+  const STATES = [...new Set(constructed.flatMap((c) => c.enters))]
+
+  // --- check ---
+
+  const LAW = 'a statement reads each column under its own field'
+
+  const check = (_p: Plan, o: ReadonlyArray<Observation>, e: Expected): Verdict => {
+    const a = answer(o)
+    return (
+      differs('run', LAW, a?.setup, undefined, 'the harness answered') ??
+      differs('run', LAW, a?.result, 'ok', 'result') ??
+      differs('run', LAW, a?.rows, e.read, 'the rows the statement read, in a fixed order') ??
+      differs('run', LAW, a?.stored, e.stored, 'the rows the table holds afterwards, in id order') ??
+      pass
+    )
+  }
+
+  oracleProperty({
+    id: dialect === 'sqlite' ? 'drizzle-query-reads-by-column' : 'drizzle-pg-query-reads-by-column',
+    owns: ['src/harness.ts'],
+    law: {
+      statement:
+        'For every order of the columns of two tables in the database, rows they hold, and select (from the table, through an alias, joined inner or left to the other table, joined to itself, from a derived table of every column, or a UNION ALL), insert, update or delete that reads through (), the table, the tuple of every column, a tuple of some columns in another order, or a FromRow struct of some columns, the statement succeeds, reads each row with the value of each column under that column\'s field (a select the rows its shape gives, a joined row as both tables\' rows, a left join\'s unmatched row with none; an insert the row inserted, an update the rows changed, as changed, a delete the rows removed), and leaves the table holding the rows it wrote.',
+      authority:
+        'the returning docs (sqlite/src/builder/insert.rs, update.rs, delete.rs): "Pass one column or expression, a tuple, or `()` for every column", "The row type is inferred like a SELECT\'s"; a table as the target is `SelectStar`, every column, as `()` is (procmacros/src/sqlite/table/alias.rs, `IntoSelectTarget`), and so are an aliased table and a derived table\'s fields; a join through `()` reads each table\'s row, `Option` on the nullable side of a left join (tests/sqlite/joins.rs); a FromRow struct reads the columns its fields name (`#[column(Table::col)]`); decision by Daiji Yamashita (GitHub Daiius), 2026-12-10, after a report that `.returning(())` read values out of place once a column was added',
+      limits:
+        (dialect === 'sqlite'
+          ? 'SQLite (rusqlite) only; two tables, `items (id INTEGER PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, n INTEGER NOT NULL, m TEXT)` and `tags (id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL, label TEXT NOT NULL)`, made'
+          : 'PostgreSQL (postgres-sync) only, the database DRIZZLE_ORACLE_PG_URL names (without it every test fails); two tables, `items (id BIGINT PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, n BIGINT NOT NULL, m TEXT)` and `tags (id BIGINT PRIMARY KEY, item_id BIGINT NOT NULL, label TEXT NOT NULL)`, made') +
+        ' with plain SQL in any column order, up to three rows each; one statement, its WHERE on id; joins on `tags.item_id = items.id` or on the id; one derived table of every column; one UNION ALL; on PostgreSQL, one DISTINCT ON (n) ordered by n and id. The shapes read through the targets that compile for them (`DIALECT_SHAPES`). Row order is not compared. No views, CTEs, nested derived tables, or joins of more than two sources.',
+    },
+    histories: { arbitrary: historyArbOf(dialect), states: STATES, runs: 50, fixedSeeds: [20261210], constructed },
+    resolve: resolveOf(dialect),
+    model,
+    reached: (_p: Plan, _t: ReadonlyArray<Observation>, e: Expected) => new Set(e.events.filter((v) => STATES.includes(v))),
+    driver,
+    check,
+    calibrations: [
+      {
+        name: 'a value read under the field of another column',
+        law: LAW,
+        difference: 'the rows the statement read',
+        history: { constructed: 'select through tuple, columns in another order' },
+        corrupt: corrupt((a) => ({ ...a, rows: a.rows?.map((r) => ({ ...r, a: r.b, b: r.a })) })),
+      },
+      {
+        name: 'the inserted row missing from the table',
+        law: LAW,
+        difference: 'the rows the table holds afterwards',
+        history: { constructed: 'insert through tuple, columns in another order' },
+        corrupt: corrupt((a) => ({ ...a, stored: a.stored?.filter((r) => r.id !== 4) })),
+      },
+    ],
+  })
 }

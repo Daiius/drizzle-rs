@@ -195,6 +195,7 @@ oracleProperty({
     {
       name: 'the second push rebuilds',
       law: LAW_CONVERGE,
+      difference: 'second push: schema changed',
       history: { constructed: 'add and change columns under rows' },
       corrupt: corrupt((a) => ({ ...a, again: { result: 'ok', schemaChanged: true } })),
     },
@@ -221,6 +222,7 @@ oracleProperty({
     {
       name: 'a kept value lost',
       law: LAW_KEEP,
+      difference: 'rows (a timestamp within the request as <now>)',
       history: { constructed: 'add and change columns under rows' },
       corrupt: corrupt((a) => ({ ...a, rows: { ...a.rows, a: (a.rows?.a ?? []).map((r) => ({ ...r, x: null })) } })),
     },
@@ -247,6 +249,7 @@ oracleProperty({
     {
       name: 'a refused push dropped the column',
       law: LAW_FAIL,
+      difference: 'foreign keys, against prev',
       history: { constructed: 'drop a column with values' },
       corrupt: corrupt((a) => ({ ...a, schema: typeof a.createdCur === 'string' ? a.schema : a.createdCur })),
     },
@@ -273,6 +276,7 @@ oracleProperty({
     {
       name: 'enforcement left switched',
       law: LAW_FK,
+      difference: 'enforcement after the push',
       history: { constructed: 'rebuild a table that rows point at' },
       corrupt: corrupt((a) => ({ ...a, fkAfter: !a.fkBefore })),
     },

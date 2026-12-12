@@ -160,6 +160,7 @@ oracleProperty({
     {
       name: 'the second run applies an empty set instead of answering UpToDate',
       law: LAW_CONVERGE,
+      difference: 'second run: MigrateOutcome::UpToDate',
       history: { constructed: 'add and change columns under rows' },
       corrupt: corrupt((a) => ({ ...a, again: { result: 'ok', applied: [], schemaChanged: false } })),
     },
@@ -186,6 +187,7 @@ oracleProperty({
     {
       name: 'a dropped column missing from data_loss',
       law: LAW_KEEP,
+      difference: 'data_loss, as a set',
       history: { constructed: 'drop a column with values' },
       corrupt: corrupt((a) => ({ ...a, dataLoss: [] })),
     },
@@ -212,6 +214,7 @@ oracleProperty({
     {
       name: 'a failed migration recorded',
       law: LAW_FAIL,
+      difference: 'tracking table',
       history: { constructed: 'a unique constraint over duplicates' },
       corrupt: corrupt((a) => ({ ...a, tracking: [...(a.tracking ?? []), { name: '0001_cur', applied: false }] })),
     },
@@ -237,6 +240,7 @@ oracleProperty({
     {
       name: 'enforcement left switched',
       law: LAW_FK,
+      difference: 'enforcement after the run',
       history: { constructed: 'apply with foreign keys off' },
       corrupt: corrupt((a) => ({ ...a, fkAfter: !a.fkBefore })),
     },
