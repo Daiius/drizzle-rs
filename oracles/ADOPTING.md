@@ -193,10 +193,13 @@ turtles だけは README を読んだだけで、動かしていません。ほ�
 
 Orckales で書いた oracle 1 つ（`core/tests/select_head_oracle.rs`、`ends_select_head` と `write_select_columns`）を、両方の道具に掛けました。改変はどちらも cargo-mutants 27.1.0 の定義です。
 
-| 道具 | 改変 | 生き残り | 時間 |
+| 道具 | 改変 | 生き残り | 最初のビルドからの時間 |
 |---|---|---|---|
-| cargo-schemata（1 回のビルド、1 job） | 45 | 3 | 18 秒（ビルド 16.6 秒、実行 0.7 秒） |
-| Orckales（改変ごとにビルド、1 job） | 54（呼び出し先の 9 件を含む） | 4（同じ 3 件と、呼び出し先の 1 件） | 132 秒 |
+| この仕組みの schemata（同じテストのバイナリを直接回す） | 24 | 6 | 5.3 秒（ビルド 4.7 秒、実行 0.6 秒） |
+| cargo-schemata | 45 | 3 | 4.9 秒（ビルド 4.3 秒、実行 0.3 秒） |
+| Orckales（改変ごとにビルド） | 54（呼び出し先の 9 件を含む） | 4（cargo-schemata と同じ 3 件と、呼び出し先の 1 件） | 57〜59 秒 |
+
+どれも 1 job、依存は取得済みで、2〜3 回測った値です。速さは schemata どうしでほぼ同じです。改変の種類は違います。cargo-schemata には match の腕の削除があり、この仕組みには条件を true・false に固定する改変があります。
 
 改変ごとにビルドする方式の費用は、組み立てるバイナリで決まります（`core` の 1 行を変えた後の再ビルド、rustc 1.100.1）。
 
@@ -205,4 +208,4 @@ Orckales で書いた oracle 1 つ（`core/tests/select_head_oracle.rs`、`ends_
 | harness（SQLite と PostgreSQL） | 1.3 秒（LLD を外すと 2.3 秒、差分コンパイルを切ると 3.2 秒） |
 | drizzle の SQLite のテスト全体 | 12〜13 秒 |
 
-cargo-schemata は、`--workspace` を付けると `core` を壊して `drizzle` のテストで判定できます（45 件で 71 秒、うちビルド 61 秒）。
+cargo-schemata は、`--workspace` を付けると `core` を壊して `drizzle` のテストで判定できます（45 件で 71 秒、うちビルド 61 秒。最初の 1 回だけの値）。
