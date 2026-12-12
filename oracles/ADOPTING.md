@@ -175,3 +175,16 @@ gap を「等価な改変」と呼んで片付けることはしません。
   - **方言の一致**: 同じ論理スキーマの変更について、SQLite と PostgreSQL で残る列・制約が同じになる（範囲は要相談）。
 - 橋: 常駐 native の harness。drizzle-rs の dev 依存にある同期の `rusqlite` と `postgres` で足りるので、tokio は要りません。
 - schemata の対象: `migrations/src/sqlite/diff.rs`、`statements.rs`、`rebuild_data.rs`、PostgreSQL の `diff.rs`、`statements.rs`。
+
+## 付録: Rust だけで済ませるときの道具（2026-12-12 に調べた）
+
+README とソースを読んで比べたもので、どれもこのリポジトリではまだ動かしていません。
+
+| 道具 | 何をするか | この仕組みとの違い |
+|---|---|---|
+| [Orckales](https://github.com/tunnckoCoreHQ/orckales)（0.1.1） | TanStack Oracles を Rust に移したもの。law・model・driver・check・calibration を Rust で書き、`cargo orckales gaps` で死角を探す | model も proptest も Rust。改変は cargo-mutants なので、1 件ごとにビルドする。「通ったが値が変わらない」（not infected）の区別は無い |
+| [cargo-schemata](https://github.com/t09tanaka/cargo-schemata)（0.8.0） | 全部の改変を 1 回のビルドに埋め込む。`#[mutate]` を付けなくてよい | 判定は `cargo test`。law ごとの判定は無い |
+| [turtles](https://github.com/Turbolet85/turtles)（0.3.0） | 同上。届いたテストだけを流し、結果をキャッシュする | 同上 |
+
+- 新しく始めるリポジトリで、model も Rust で書いてよいなら、まず Orckales を試す。
+- この仕組みが向くのは、1 つの law を TypeScript と Rust の両方に当てたいときと、改変が多くて 1 件ごとのビルドを待てないとき。

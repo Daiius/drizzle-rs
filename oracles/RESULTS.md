@@ -339,7 +339,7 @@ The new code's gaps:
 
 | Mutant | Function | Why it survives |
 |---|---|---|
-| 19434103832597 | `data_loss` (`name != table.1` to `==`) | Equivalent: a dropped table is never renamed, so its `table_before` names the same table either way. |
+| 19434103832597 | `data_loss` (`name != table.1` to `==`) | A dropped table is never renamed, so its `table_before` names the same table either way: the comparison decides nothing there. |
 | 19434103832579 | `data_loss` (a hint's schema) | SQLite has no schemas; the grammar makes none. |
 | 19434103832585 | `data_loss` (`&&` to `\|\|` in the table hint) | The hint must still turn a drop and a create into a rename; with one answer per history, no other table qualifies. |
 | 47077303255043, 47077303255045 | `sqlite::helpers::returning` (every target as every column) | The query oracle's tuple is every column in the declared order, so writing it as every column changes nothing. A tuple of some columns is outside the grammar. |
@@ -363,8 +363,9 @@ set; 382 mutants, `sqlite::helpers::returning` now `core::helpers::returning`):
 reached and survive: 2 would need a select head that ends in another
 parenthesis (`SELECT COUNT(..) FROM`), which the grammar does not make, and
 `is_some_and` to `is_none_or` differs only for unbalanced parentheses. Its 2
-other gaps are equivalent: `write_select_columns` checks again that `FROM`
-follows, so dropping the early `return false` changes nothing.
+other gaps are a check made twice: `write_select_columns` checks again that
+`FROM` follows, so dropping the early `return false` changes nothing. The
+gaps stay open: one of the two checks could go (no change made here).
 
 Two faults of the gap check turned up on the way: a function that lost
 `#[mutate]` kept its mutants in the table, counted as not reached on every
@@ -437,3 +438,12 @@ reports it as `killed (memory)`.
   failure that stopped it: the rest is `pending`, nothing has failed, and
   `success` is true. The gap check read such runs (3 / 220) as gaps; it now
   runs them again without `--bail`.
+
+### On `@tanstack/oracles` 0.0.7 (2026-12-12)
+
+From 0.0.1: the same 2279 tests pass, and the gap check gives the same
+result (382 mutants: 241 killed, 50 gaps, 16 not infected, 75 not reached).
+Every calibration now names the difference it must be rejected for
+(`difference`), not only the law, since each law here judges several. The
+query oracle opens with its contract, as the rule `oracle/law-block` of the
+next release asks; that rule has not been run here yet.
