@@ -5,7 +5,9 @@ use drizzle_sqlite::values::SQLiteValue;
 
 #[cfg(feature = "uuid")]
 use crate::common::schema::sqlite::ComplexSchema;
-use crate::common::schema::sqlite::{InsertSimple, SelectSimple, Simple, SimpleSchema};
+use crate::common::schema::sqlite::{
+    InsertSimple, SelectSimple, Simple, SimpleComplexSchema, SimpleSchema,
+};
 
 #[drizzle::test]
 fn test_simple_select_all_sql_generation(db: &mut TestDb<SimpleSchema>) {
@@ -482,4 +484,37 @@ fn repeated_named_placeholder_binds_one_value(db: &mut TestDb<SimpleSchema>) {
     let rows: Vec<SelectSimple> = prepared.all(drizzle_client!(), [name.bind("alice")]);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, 1);
+}
+
+/// `returning(())` names the columns of the changed table, not of a table in
+/// the `WITH` clause before it.
+#[drizzle::test]
+fn returning_every_column_after_with_names_the_changed_table(db: &mut TestDb<SimpleComplexSchema>) {
+    let SimpleComplexSchema { simple, complex } = schema;
+    db.insert(simple)
+        .values([InsertSimple::new("gone").with_id(1)])
+        .execute();
+
+    tag!(ComplexIdsTag, "complex_ids");
+    let complex_ids = drizzle::sqlite::builder::QueryBuilder::new::<SimpleComplexSchema>()
+        .select(complex.id)
+        .from(complex)
+        .into_cte(ComplexIdsTag);
+
+    let stmt = db
+        .with(&complex_ids)
+        .delete(simple)
+        .r#where(eq(simple.id, 1))
+        .returning(());
+    let sql = stmt.to_sql().sql();
+    assert!(sql.ends_with(r#"RETURNING "id", "name""#), "sql: {sql}");
+    // Wrapped, as in a subquery or a CTE body, the list stays the columns.
+    let wrapped = stmt.to_sql().parens().sql();
+    assert!(
+        wrapped.ends_with(r#"RETURNING "id", "name")"#),
+        "sql: {wrapped}"
+    );
+    let rows: Vec<SelectSimple> = stmt.all();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "gone");
 }

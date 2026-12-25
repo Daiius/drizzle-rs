@@ -29,9 +29,8 @@
 //! assert_eq!(sql.sql(), r#"SELECT "id" FROM "users" LIMIT 10"#);
 //! ```
 
-use crate::prelude::Cow;
 use crate::{
-    PaginationArg, SQL, SQLChunk, SQLModel, SQLSchemaType, SQLTable, ToSQL, Token,
+    PaginationArg, SQL, SQLChunk, SQLModel, SQLSchemaType, SQLTable, TableSqlRef, ToSQL, Token,
     builder::OffsetAllowed,
     expr::Expr,
     traits::{SQLParam, columns_in},
@@ -52,16 +51,14 @@ pub const MYSQL_UNBOUNDED_LIMIT: &str = "9223372036854775807";
 /// Renders `SELECT <columns>`.
 ///
 /// When `columns` is empty and a table follows in `FROM`, rendering expands
-/// the projection into that table's columns. A table as `columns` selects
-/// every column of it, as `"table"."column"`, in their declared order; an
-/// aliased table or a derived table's fields (`"table" AS "alias"`), as
-/// `"alias"."column"`.
+/// the projection into that table's columns. A table as `columns`, alone or
+/// aliased, is written as its columns too.
 pub fn select<'a, Value, T>(columns: T) -> SQL<'a, Value>
 where
     Value: SQLParam,
     T: ToSQL<'a, Value>,
 {
-    SQL::from(Token::SELECT).append(table_columns(columns.into_sql()))
+    SQL::from(Token::SELECT).append(columns.into_sql())
 }
 
 /// Renders `SELECT DISTINCT <columns>`, like [`select`].
@@ -70,94 +67,33 @@ where
     Value: SQLParam,
     T: ToSQL<'a, Value>,
 {
-    SQL::from_iter([Token::SELECT, Token::DISTINCT]).append(table_columns(columns.into_sql()))
+    SQL::from_iter([Token::SELECT, Token::DISTINCT]).append(columns.into_sql())
 }
 
-/// A projection that is one table, or one aliased table, written as that
-/// table's columns: the row type reads every column in its declared order,
-/// which `"table"` alone (a column named like the table, or nothing) does not
-/// give. Any other projection, and a table whose columns are unknown, is
-/// returned unchanged.
+/// The table that `statement`, an INSERT, UPDATE or DELETE so far, changes:
+/// the first table outside any parentheses after the first `INSERT`,
+/// `UPDATE` or `DELETE` outside any parentheses. A table in a `WITH` clause,
+/// the `UPDATE` of `ON CONFLICT DO UPDATE` and a subquery in its `SET` are
+/// not taken for it.
 #[cfg_attr(
     feature = "schemata",
-    schemata_macro::mutate("core::helpers::table_columns")
+    schemata_macro::mutate("core::helpers::changed_table")
 )]
-pub fn table_columns<'a, Value: SQLParam>(columns: SQL<'a, Value>) -> SQL<'a, Value> {
-    let (table, alias) = match columns.chunks.as_slice() {
-        [SQLChunk::Table(table)] => (*table, None),
-        [
-            SQLChunk::Table(table),
-            SQLChunk::Token(Token::AS),
-            SQLChunk::Ident(alias),
-        ] => (*table, Some(alias.clone())),
-        _ => return columns,
-    };
-    if table.column_names.is_empty() {
-        return columns;
-    }
-    SQL::join(
-        table.column_names.iter().map(|name| {
-            let source = match &alias {
-                Some(alias) => SQLChunk::Ident(alias.clone()),
-                None => SQLChunk::Table(table),
-            };
-            SQL::empty()
-                .push(source)
-                .push(Token::DOT)
-                .push(SQLChunk::Ident(Cow::Borrowed(*name)))
-        }),
-        Token::COMMA,
-    )
-}
-
-/// The columns of `RETURNING` for `statement`, an INSERT, UPDATE or DELETE
-/// so far. Every column (`()`, or the table itself) is the target's columns
-/// by name, in their declared order: the row is read in that order, and
-/// `RETURNING *` gives the table's order in the database, which differs once
-/// a column was added later or the table was made by an older schema. The
-/// target is the first table after the `INSERT`, `UPDATE` or `DELETE` outside
-/// any parentheses, so that a table in a `WITH` clause is not taken for it.
-/// `*` remains when the target's columns are unknown.
-#[cfg_attr(
-    feature = "schemata",
-    schemata_macro::mutate("core::helpers::returning_columns")
-)]
-fn returning_columns<'a, Value: SQLParam>(
-    statement: &SQL<'a, Value>,
-    columns: SQL<'a, Value>,
-) -> SQL<'a, Value> {
-    if !matches!(columns.chunks.as_slice(), [] | [SQLChunk::Table(_)]) {
-        return columns;
-    }
+fn changed_table<Value: SQLParam>(statement: &SQL<'_, Value>) -> Option<TableSqlRef> {
     let mut depth = 0usize;
-    let mut verb = None;
-    for (index, chunk) in statement.chunks.iter().enumerate() {
+    let mut verb_seen = false;
+    for chunk in &statement.chunks {
         match chunk {
             SQLChunk::Token(Token::LPAREN) => depth += 1,
             SQLChunk::Token(Token::RPAREN) => depth = depth.saturating_sub(1),
             SQLChunk::Token(Token::INSERT | Token::UPDATE | Token::DELETE) if depth == 0 => {
-                verb = Some(index);
+                verb_seen = true;
             }
+            SQLChunk::Table(table) if depth == 0 && verb_seen => return Some(*table),
             _ => {}
         }
     }
-    let target = verb.and_then(|verb| {
-        statement.chunks[verb..]
-            .iter()
-            .find_map(|chunk| match chunk {
-                SQLChunk::Table(table) => Some(table.column_names),
-                _ => None,
-            })
-    });
-    match target {
-        Some(names) if !names.is_empty() => SQL::join(
-            names
-                .iter()
-                .map(|name| SQL::empty().push(SQLChunk::Ident(Cow::Borrowed(*name)))),
-            Token::COMMA,
-        ),
-        _ => SQL::from(Token::STAR),
-    }
+    None
 }
 
 /// Clauses found outside any parentheses of a query used as a set-operation
@@ -615,16 +551,25 @@ where
         .append(value.into_pagination_sql())
 }
 
-/// Appends `RETURNING <columns>`. `()` and the target table itself are the
-/// target's columns by name (see [`returning_columns`]).
+/// Appends `RETURNING <columns>`. `()` is the changed table, and a table is
+/// written as its columns by name, in their declared order: rows are read in that order, and `RETURNING *` gives the
+/// table's order in the database, which differs once a column was added
+/// later. `RETURNING *` remains when the changed table is not known.
 #[must_use]
 pub fn returning<'a, V, T>(statement: SQL<'a, V>, columns: T) -> SQL<'a, V>
 where
     V: SQLParam,
     T: ToSQL<'a, V>,
 {
-    let columns = returning_columns(&statement, columns.into_sql());
-    statement.push(Token::RETURNING).append(columns)
+    let columns = columns.into_sql();
+    let statement = statement.push(Token::RETURNING);
+    if !columns.chunks.is_empty() {
+        return statement.append(columns);
+    }
+    match changed_table(&statement) {
+        Some(table) => statement.push(SQLChunk::Table(table)),
+        None => statement.push(Token::STAR),
+    }
 }
 
 /// Renders `UPDATE <table>`.
