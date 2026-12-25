@@ -263,8 +263,7 @@ drizzle_core::builder_methods! {
     prepare;
 }
 
-/// Renders `SELECT DISTINCT ON (on) columns`; a table as `columns`, as its
-/// columns (see [`drizzle_core::helpers::select`]).
+/// Renders `SELECT DISTINCT ON (on) columns`.
 fn select_distinct_on<'a, On, Columns>(on: On, columns: Columns) -> SQL<'a, PostgresValue<'a>>
 where
     On: ToSQL<'a, PostgresValue<'a>>,
@@ -273,7 +272,7 @@ where
     SQL::from_iter([Token::SELECT, Token::DISTINCT, Token::ON, Token::LPAREN])
         .append(on.into_sql())
         .push(Token::RPAREN)
-        .append(drizzle_core::helpers::table_columns(columns.into_sql()))
+        .append(columns.into_sql())
 }
 
 #[cfg(test)]
