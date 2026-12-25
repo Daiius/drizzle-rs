@@ -587,3 +587,25 @@ fn execute_on_a_returning_statement_reports_the_changed_rows(db: &mut TestDb<Sim
     let names: Vec<String> = db.select(simple.name).from(simple).all();
     assert_eq!(names, ["c"]);
 }
+
+/// `returning(())` after `ON CONFLICT DO UPDATE` names the inserted table's
+/// columns: the `UPDATE` of the conflict clause is not the statement's verb.
+#[drizzle::test]
+fn upsert_returning_every_column_names_the_table(db: &mut TestDb<SimpleSchema>) {
+    let SimpleSchema { simple } = schema;
+    db.insert(simple)
+        .values([InsertSimple::new("before").with_id(40)])
+        .execute();
+
+    let stmt = db
+        .insert(simple)
+        .values([InsertSimple::new("ignored").with_id(40)])
+        .on_conflict(simple.id)
+        .do_update(UpdateSimple::default().with_name("after"))
+        .returning(());
+    let sql = stmt.to_sql().sql();
+    assert!(sql.ends_with(r#"RETURNING "id", "name""#), "sql: {sql}");
+    let rows: Vec<SelectSimple> = stmt.all();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "after");
+}

@@ -71,31 +71,29 @@ where
 }
 
 /// The table that `statement`, an INSERT, UPDATE or DELETE so far, changes:
-/// the first table after its `INSERT`, `UPDATE` or `DELETE` outside any
-/// parentheses, so that a table in a `WITH` clause is not taken for it.
+/// the first table outside any parentheses after the first `INSERT`,
+/// `UPDATE` or `DELETE` outside any parentheses. A table in a `WITH` clause,
+/// the `UPDATE` of `ON CONFLICT DO UPDATE` and a subquery in its `SET` are
+/// not taken for it.
 #[cfg_attr(
     feature = "schemata",
     schemata_macro::mutate("core::helpers::changed_table")
 )]
 fn changed_table<Value: SQLParam>(statement: &SQL<'_, Value>) -> Option<TableSqlRef> {
     let mut depth = 0usize;
-    let mut verb = None;
-    for (index, chunk) in statement.chunks.iter().enumerate() {
+    let mut verb_seen = false;
+    for chunk in &statement.chunks {
         match chunk {
             SQLChunk::Token(Token::LPAREN) => depth += 1,
             SQLChunk::Token(Token::RPAREN) => depth = depth.saturating_sub(1),
             SQLChunk::Token(Token::INSERT | Token::UPDATE | Token::DELETE) if depth == 0 => {
-                verb = Some(index);
+                verb_seen = true;
             }
+            SQLChunk::Table(table) if depth == 0 && verb_seen => return Some(*table),
             _ => {}
         }
     }
-    statement.chunks[verb?..]
-        .iter()
-        .find_map(|chunk| match chunk {
-            SQLChunk::Table(table) => Some(*table),
-            _ => None,
-        })
+    None
 }
 
 /// Clauses found outside any parentheses of a query used as a set-operation
