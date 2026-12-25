@@ -30,7 +30,7 @@
 //! ```
 
 use crate::{
-    PaginationArg, SQL, SQLChunk, SQLModel, SQLSchemaType, SQLTable, ToSQL, Token,
+    PaginationArg, SQL, SQLChunk, SQLModel, SQLSchemaType, SQLTable, TableSqlRef, ToSQL, Token,
     builder::OffsetAllowed,
     expr::Expr,
     traits::{SQLParam, columns_in},
@@ -52,7 +52,7 @@ pub const MYSQL_UNBOUNDED_LIMIT: &str = "9223372036854775807";
 ///
 /// When `columns` is empty and a table follows in `FROM`, rendering expands
 /// the projection into that table's columns. A table as `columns`, alone or
-/// aliased, is rendered as its columns too (see [`SQL::sql`]).
+/// aliased, is written as its columns too.
 pub fn select<'a, Value, T>(columns: T) -> SQL<'a, Value>
 where
     Value: SQLParam,
@@ -77,7 +77,7 @@ where
     feature = "schemata",
     schemata_macro::mutate("core::helpers::changed_table")
 )]
-fn changed_table<'a, Value: SQLParam>(statement: &SQL<'a, Value>) -> Option<SQLChunk<'a, Value>> {
+fn changed_table<Value: SQLParam>(statement: &SQL<'_, Value>) -> Option<TableSqlRef> {
     let mut depth = 0usize;
     let mut verb = None;
     for (index, chunk) in statement.chunks.iter().enumerate() {
@@ -93,7 +93,7 @@ fn changed_table<'a, Value: SQLParam>(statement: &SQL<'a, Value>) -> Option<SQLC
     statement.chunks[verb?..]
         .iter()
         .find_map(|chunk| match chunk {
-            SQLChunk::Table(table) => Some(SQLChunk::Table(*table)),
+            SQLChunk::Table(table) => Some(*table),
             _ => None,
         })
 }
@@ -554,8 +554,7 @@ where
 }
 
 /// Appends `RETURNING <columns>`. `()` is the changed table, and a table is
-/// rendered as its columns by name, in their declared order (see
-/// [`SQL::sql`]): rows are read in that order, and `RETURNING *` gives the
+/// written as its columns by name, in their declared order: rows are read in that order, and `RETURNING *` gives the
 /// table's order in the database, which differs once a column was added
 /// later. `RETURNING *` remains when the changed table is not known.
 #[must_use]
@@ -565,16 +564,13 @@ where
     T: ToSQL<'a, V>,
 {
     let columns = columns.into_sql();
-    let target = if columns.chunks.is_empty() {
-        changed_table(&statement)
-    } else {
-        None
-    };
     let statement = statement.push(Token::RETURNING);
-    match target {
-        Some(table) => statement.push(table),
-        None if columns.chunks.is_empty() => statement.push(Token::STAR),
-        None => statement.append(columns),
+    if !columns.chunks.is_empty() {
+        return statement.append(columns);
+    }
+    match changed_table(&statement) {
+        Some(table) => statement.push(SQLChunk::Table(table)),
+        None => statement.push(Token::STAR),
     }
 }
 

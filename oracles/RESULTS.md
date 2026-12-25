@@ -196,6 +196,8 @@ through an alias), `()` from a derived table reads its projection, `UNION
 ALL` reads both operands, and a `FromRow` struct reads by the names its
 fields map to (`AS "count"`).
 
+> Since the merge of upstream main and its PR #130 (2026-12-26), `table_columns` is gone: a table that is the whole projection or the whole `RETURNING` list is written as its columns when the statement is rendered (`SQL::write_table` in `core/src/sql/mod.rs`).
+
 ### Bug 6: bugs 4 and 5 on PostgreSQL (fixed)
 
 The query oracle runs on PostgreSQL too (`src/pgQuery.oracle.test.ts`,

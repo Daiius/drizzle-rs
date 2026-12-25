@@ -508,6 +508,12 @@ fn returning_every_column_after_with_names_the_changed_table(db: &mut TestDb<Sim
         .returning(());
     let sql = stmt.to_sql().sql();
     assert!(sql.ends_with(r#"RETURNING "id", "name""#), "sql: {sql}");
+    // Wrapped, as in a subquery or a CTE body, the list stays the columns.
+    let wrapped = stmt.to_sql().parens().sql();
+    assert!(
+        wrapped.ends_with(r#"RETURNING "id", "name")"#),
+        "sql: {wrapped}"
+    );
     let rows: Vec<SelectSimple> = stmt.all();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].name, "gone");
