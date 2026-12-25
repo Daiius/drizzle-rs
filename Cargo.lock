@@ -2419,7 +2419,6 @@ dependencies = [
  "mysql",
  "mysql_async",
  "mysql_common",
- "pastey",
  "postgres",
  "puffin 0.20.0",
  "puffin_egui",
@@ -2431,6 +2430,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "tempfile",
  "time",
  "tokio",
  "tokio-postgres",
@@ -2446,7 +2446,6 @@ dependencies = [
 name = "drizzle-cli"
 version = "0.5.0"
 dependencies = [
- "anyhow",
  "assert_cmd",
  "clap",
  "colored",
@@ -2527,7 +2526,6 @@ dependencies = [
  "serde",
  "serde_json",
  "syn 2.0.119",
- "toml",
  "uuid",
 ]
 
@@ -2556,6 +2554,7 @@ dependencies = [
  "syn 2.0.119",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio-postgres",
  "toml",
  "uuid",
 ]
@@ -2568,7 +2567,10 @@ dependencies = [
  "bytes",
  "chrono",
  "compact_str",
+ "const_format",
  "drizzle-core",
+ "drizzle-macros",
+ "drizzle-migrations",
  "drizzle-types",
  "flate2",
  "jiff",
@@ -2579,6 +2581,13 @@ dependencies = [
  "smallvec",
  "time",
  "uuid",
+]
+
+[[package]]
+name = "drizzle-no-std-tests"
+version = "0.0.0"
+dependencies = [
+ "drizzle",
 ]
 
 [[package]]
@@ -2599,7 +2608,6 @@ dependencies = [
  "drizzle-types",
  "geo-types",
  "jiff",
- "pastey",
  "postgres",
  "rust_decimal",
  "serde",
@@ -2641,7 +2649,6 @@ dependencies = [
  "drizzle-types",
  "jiff",
  "libsql",
- "pastey",
  "puffin 0.20.0",
  "rusqlite",
  "rust_decimal",

@@ -13,25 +13,14 @@ pub mod d1;
 #[cfg(all(feature = "durable", target_arch = "wasm32"))]
 pub mod durable;
 
+#[cfg(all(any(feature = "d1", feature = "durable"), target_arch = "wasm32"))]
+pub(crate) mod js;
+
 pub mod common;
 pub mod prepared_common;
 pub mod rows;
 
-/// The `SELECT COUNT(*) FROM source` query that `count(source)` starts.
-pub(crate) type CountSelect<'q, Schema, Source> = drizzle_sqlite::builder::select::SelectBuilder<
-    'q,
-    Schema,
-    drizzle_sqlite::builder::SelectFromSet,
-    Source,
-    drizzle_core::FromMarker<
-        super::CountMarker<'q, drizzle_sqlite::values::SQLiteValue<'q>>,
-        Source,
-    >,
-    <super::CountMarker<'q, drizzle_sqlite::values::SQLiteValue<'q>> as drizzle_core::ResolveRow<
-        Source,
-    >>::Row,
->;
-
+#[cfg(feature = "std")]
 pub(super) fn finish_foreign_key_scope<T>(
     result: drizzle_core::error::Result<T>,
     restore: drizzle_core::error::Result<()>,
@@ -49,6 +38,7 @@ pub(super) fn finish_foreign_key_scope<T>(
     }
 }
 
+#[cfg(feature = "std")]
 pub(super) fn reject_unsafe_dirty_rebuild_repair(
     set: &drizzle_migrations::Migrations,
     dirty: &[String],

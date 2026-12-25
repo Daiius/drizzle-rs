@@ -235,9 +235,8 @@ impl<Lhs, Rhs, Op, D, SQLType, Nullable> super::HasAggStatus
 where
     Lhs: super::HasAggStatus,
     Rhs: super::HasAggStatus,
-    Lhs::Status: super::CombineAggStatus<Rhs::Status>,
 {
-    type Status = <Lhs::Status as super::CombineAggStatus<Rhs::Status>>::Output;
+    type Status = <Lhs::Status as super::AggStatus>::Combine<Rhs::Status>;
 }
 
 impl<Lhs, Rhs, Op, D, SQLType, Nullable> ArithmeticRhs<D>
@@ -260,6 +259,7 @@ where
     type ValueType = <Nullable as crate::row::WrapNullable<
         <SQLType as crate::row::SQLTypeToRust<D>>::RustType,
     >>::Output;
+    type OrNull = Option<<SQLType as crate::row::SQLTypeToRust<D>>::RustType>;
 }
 
 impl<Lhs, Rhs, Op, D, SQLType, Nullable> crate::row::IntoSelectTarget
@@ -334,6 +334,7 @@ where
     type ValueType = <Nullable as crate::row::WrapNullable<
         <SQLType as crate::row::SQLTypeToRust<D>>::RustType,
     >>::Output;
+    type OrNull = Option<<SQLType as crate::row::SQLTypeToRust<D>>::RustType>;
 }
 
 impl<T, D, SQLType, Nullable> crate::row::IntoSelectTarget for ColumnNeg<T, D, SQLType, Nullable> {

@@ -7,7 +7,7 @@
 use crate::dialect::{Dialect, DialectTypes};
 use crate::dialect::{DialectSupports, feature};
 use crate::sql::{SQL, Token};
-use crate::traits::{SQLParam, ToSQL};
+use crate::traits::SQLParam;
 use crate::types::{DataType, Integral, Textual};
 use crate::{MySQLDialect, PostgresDialect, SQLiteDialect};
 use drizzle_types::postgres::types::{
@@ -120,7 +120,7 @@ impl DialectSupports<feature::Repeat> for MySQLDialect {}
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(upper(users.name).sql(), r#"UPPER ("users"."name")"#);
+/// assert_eq!(upper(users.name).sql(), r#"UPPER("users"."name")"#);
 /// ```
 ///
 /// # Type safety
@@ -150,7 +150,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: Textual,
 {
-    SQLExpr::new(SQL::func("UPPER", expr.into_sql()))
+    SQLExpr::new(SQL::func("UPPER", expr.into_expr_sql()))
 }
 
 /// Converts text to lower case (`LOWER`).
@@ -172,7 +172,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(lower(users.email).sql(), r#"LOWER ("users"."email")"#);
+/// assert_eq!(lower(users.email).sql(), r#"LOWER("users"."email")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn lower<'a, V, E>(
@@ -183,7 +183,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: Textual,
 {
-    SQLExpr::new(SQL::func("LOWER", expr.into_sql()))
+    SQLExpr::new(SQL::func("LOWER", expr.into_expr_sql()))
 }
 
 // =============================================================================
@@ -209,7 +209,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(trim(users.name).sql(), r#"TRIM ("users"."name")"#);
+/// assert_eq!(trim(users.name).sql(), r#"TRIM("users"."name")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn trim<'a, V, E>(
@@ -220,7 +220,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: Textual,
 {
-    SQLExpr::new(SQL::func("TRIM", expr.into_sql()))
+    SQLExpr::new(SQL::func("TRIM", expr.into_expr_sql()))
 }
 
 /// Removes leading spaces (`LTRIM`).
@@ -242,7 +242,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(ltrim(users.name).sql(), r#"LTRIM ("users"."name")"#);
+/// assert_eq!(ltrim(users.name).sql(), r#"LTRIM("users"."name")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn ltrim<'a, V, E>(
@@ -253,7 +253,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: Textual,
 {
-    SQLExpr::new(SQL::func("LTRIM", expr.into_sql()))
+    SQLExpr::new(SQL::func("LTRIM", expr.into_expr_sql()))
 }
 
 /// Removes trailing spaces (`RTRIM`).
@@ -275,7 +275,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(rtrim(users.name).sql(), r#"RTRIM ("users"."name")"#);
+/// assert_eq!(rtrim(users.name).sql(), r#"RTRIM("users"."name")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn rtrim<'a, V, E>(
@@ -286,7 +286,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: Textual,
 {
-    SQLExpr::new(SQL::func("RTRIM", expr.into_sql()))
+    SQLExpr::new(SQL::func("RTRIM", expr.into_expr_sql()))
 }
 
 // =============================================================================
@@ -316,7 +316,7 @@ where
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// // Case-insensitive comparison on SQLite.
 /// let cond = eq(collate(users.name, "NOCASE"), "alice");
-/// assert_eq!(cond.sql(), r#"("users"."name" COLLATE "NOCASE")= ?"#);
+/// assert_eq!(cond.sql(), r#"("users"."name" COLLATE "NOCASE") = ?"#);
 /// ```
 pub fn collate<'a, V, E>(
     expr: E,
@@ -327,7 +327,12 @@ where
     E: Expr<'a, V>,
     E::SQLType: Textual,
 {
-    let inner = expr.into_sql().parens_if_subquery();
+    let inner = expr.into_expr_sql().parens_if_subquery();
+    let inner = if super::ops::is_compound(&inner) {
+        inner.parens()
+    } else {
+        inner
+    };
     SQLExpr::new(
         SQL::token(Token::LPAREN)
             .append(inner)
@@ -362,7 +367,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(length(users.name).sql(), r#"LENGTH ("users"."name")"#);
+/// assert_eq!(length(users.name).sql(), r#"LENGTH("users"."name")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn length<'a, V, E>(
@@ -380,7 +385,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: LengthPolicy<V::DialectMarker>,
 {
-    SQLExpr::new(SQL::func("LENGTH", expr.into_sql()))
+    SQLExpr::new(SQL::func("LENGTH", expr.into_expr_sql()))
 }
 
 // =============================================================================
@@ -432,7 +437,7 @@ where
     type Aggregate = E::Aggregate;
 
     fn length_sql(self) -> Option<SQL<'a, V>> {
-        Some(self.into_sql())
+        Some(self.into_expr_sql())
     }
 }
 
@@ -459,11 +464,11 @@ where
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// // The first three characters.
 /// let prefix = substr(users.name, 1, 3);
-/// assert_eq!(prefix.sql(), r#"SUBSTR ("users"."name", ?, ?)"#);
+/// assert_eq!(prefix.sql(), r#"SUBSTR("users"."name", ?, ?)"#);
 ///
 /// // Every character from the fourth on.
 /// let tail = substr(users.name, 4, ());
-/// assert_eq!(tail.sql(), r#"SUBSTR ("users"."name", ?)"#);
+/// assert_eq!(tail.sql(), r#"SUBSTR("users"."name", ?)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn substr<'a, V, E, S, L, M>(
@@ -488,7 +493,10 @@ where
     S::Aggregate: AggregateKind,
     L: SubstrLength<'a, V, M>,
 {
-    let mut args = expr.into_sql().push(Token::COMMA).append(start.into_sql());
+    let mut args = expr
+        .into_expr_sql()
+        .push(Token::COMMA)
+        .append(start.into_expr_sql());
     if let Some(len) = len.length_sql() {
         args = args.push(Token::COMMA).append(len);
     }
@@ -519,7 +527,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let email = replace(users.email, "@old.example", "@new.example");
-/// assert_eq!(email.sql(), r#"REPLACE ("users"."email", ?, ?)"#);
+/// assert_eq!(email.sql(), r#"REPLACE("users"."email", ?, ?)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn replace<'a, V, E, F, T>(
@@ -549,11 +557,11 @@ where
 {
     SQLExpr::new(SQL::func(
         "REPLACE",
-        expr.into_sql()
+        expr.into_expr_sql()
             .push(Token::COMMA)
-            .append(from.into_sql())
+            .append(from.into_expr_sql())
             .push(Token::COMMA)
-            .append(to.into_sql()),
+            .append(to.into_expr_sql()),
     ))
 }
 
@@ -581,7 +589,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(instr(users.email, "@").sql(), r#"INSTR ("users"."email", ?)"#);
+/// assert_eq!(instr(users.email, "@").sql(), r#"INSTR("users"."email", ?)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn instr<'a, V, E, S>(
@@ -607,7 +615,9 @@ where
 {
     SQLExpr::new(SQL::func(
         "INSTR",
-        expr.into_sql().push(Token::COMMA).append(search.into_sql()),
+        expr.into_expr_sql()
+            .push(Token::COMMA)
+            .append(search.into_expr_sql()),
     ))
 }
 
@@ -631,7 +641,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(strpos(users.name, "a").sql(), r#"STRPOS ("users"."name", $1)"#);
+/// assert_eq!(strpos(users.name, "a").sql(), r#"STRPOS("users"."name", $1)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn strpos<'a, V, E, S>(
@@ -657,7 +667,9 @@ where
 {
     SQLExpr::new(SQL::func(
         "STRPOS",
-        expr.into_sql().push(Token::COMMA).append(search.into_sql()),
+        expr.into_expr_sql()
+            .push(Token::COMMA)
+            .append(search.into_expr_sql()),
     ))
 }
 
@@ -730,8 +742,8 @@ where
     E2::Nullable: Nullability,
     E2::Aggregate: AggregateKind,
 {
-    let left = expr1.into_sql();
-    let right = expr2.into_sql();
+    let left = expr1.into_expr_sql();
+    let right = expr2.into_expr_sql();
     let sql = match V::DIALECT {
         Dialect::MySQL => SQL::func("CONCAT", left.push(Token::COMMA).append(right)),
         Dialect::SQLite | Dialect::PostgreSQL => {
@@ -767,7 +779,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let names = concat_ws(", ", [users.name, users.name]);
-/// assert_eq!(names.sql(), r#"CONCAT_WS (?, "users"."name", "users"."name")"#);
+/// assert_eq!(names.sql(), r#"CONCAT_WS(?, "users"."name", "users"."name")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn concat_ws<'a, V, S, I>(
@@ -790,9 +802,9 @@ where
     <I::Item as Expr<'a, V>>::SQLType: Textual,
     <I::Item as Expr<'a, V>>::Aggregate: AggregateKind,
 {
-    let mut sql = sep.into_sql();
+    let mut sql = sep.into_expr_sql();
     for value in values {
-        sql = sql.push(Token::COMMA).append(value.into_sql());
+        sql = sql.push(Token::COMMA).append(value.into_expr_sql());
     }
     SQLExpr::new(SQL::func("CONCAT_WS", sql))
 }
@@ -820,7 +832,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(left(users.name, 3).sql(), r#"LEFT ("users"."name", $1)"#);
+/// assert_eq!(left(users.name, 3).sql(), r#"LEFT("users"."name", $1)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn left<'a, V, E, N>(
@@ -846,7 +858,9 @@ where
 {
     SQLExpr::new(SQL::func(
         "LEFT",
-        expr.into_sql().push(Token::COMMA).append(n.into_sql()),
+        expr.into_expr_sql()
+            .push(Token::COMMA)
+            .append(n.into_expr_sql()),
     ))
 }
 
@@ -869,7 +883,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(right(users.name, 3).sql(), r#"RIGHT ("users"."name", $1)"#);
+/// assert_eq!(right(users.name, 3).sql(), r#"RIGHT("users"."name", $1)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn right<'a, V, E, N>(
@@ -895,7 +909,9 @@ where
 {
     SQLExpr::new(SQL::func(
         "RIGHT",
-        expr.into_sql().push(Token::COMMA).append(n.into_sql()),
+        expr.into_expr_sql()
+            .push(Token::COMMA)
+            .append(n.into_expr_sql()),
     ))
 }
 
@@ -920,7 +936,7 @@ where
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// // The domain part of an email address.
 /// let domain = split_part(users.email, "@", 2);
-/// assert_eq!(domain.sql(), r#"SPLIT_PART ("users"."email", $1, $2)"#);
+/// assert_eq!(domain.sql(), r#"SPLIT_PART("users"."email", $1, $2)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn split_part<'a, V, E, D, N>(
@@ -951,11 +967,11 @@ where
 {
     SQLExpr::new(SQL::func(
         "SPLIT_PART",
-        expr.into_sql()
+        expr.into_expr_sql()
             .push(Token::COMMA)
-            .append(delimiter.into_sql())
+            .append(delimiter.into_expr_sql())
             .push(Token::COMMA)
-            .append(n.into_sql()),
+            .append(n.into_expr_sql()),
     ))
 }
 
@@ -979,7 +995,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let padded = lpad(users.name, 10, ".");
-/// assert_eq!(padded.sql(), r#"LPAD ("users"."name", $1, $2)"#);
+/// assert_eq!(padded.sql(), r#"LPAD("users"."name", $1, $2)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn lpad<'a, V, E, L, F>(
@@ -1010,11 +1026,11 @@ where
 {
     SQLExpr::new(SQL::func(
         "LPAD",
-        expr.into_sql()
+        expr.into_expr_sql()
             .push(Token::COMMA)
-            .append(length.into_sql())
+            .append(length.into_expr_sql())
             .push(Token::COMMA)
-            .append(fill.into_sql()),
+            .append(fill.into_expr_sql()),
     ))
 }
 
@@ -1038,7 +1054,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let padded = rpad(users.name, 10, ".");
-/// assert_eq!(padded.sql(), r#"RPAD ("users"."name", $1, $2)"#);
+/// assert_eq!(padded.sql(), r#"RPAD("users"."name", $1, $2)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn rpad<'a, V, E, L, F>(
@@ -1069,11 +1085,11 @@ where
 {
     SQLExpr::new(SQL::func(
         "RPAD",
-        expr.into_sql()
+        expr.into_expr_sql()
             .push(Token::COMMA)
-            .append(length.into_sql())
+            .append(length.into_expr_sql())
             .push(Token::COMMA)
-            .append(fill.into_sql()),
+            .append(fill.into_expr_sql()),
     ))
 }
 
@@ -1096,7 +1112,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(initcap(users.name).sql(), r#"INITCAP ("users"."name")"#);
+/// assert_eq!(initcap(users.name).sql(), r#"INITCAP("users"."name")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn initcap<'a, V, E>(
@@ -1108,7 +1124,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: Textual,
 {
-    SQLExpr::new(SQL::func("INITCAP", expr.into_sql()))
+    SQLExpr::new(SQL::func("INITCAP", expr.into_expr_sql()))
 }
 
 /// Reverses a text value (`REVERSE`), on PostgreSQL and MySQL.
@@ -1130,7 +1146,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(reverse(users.name).sql(), r#"REVERSE ("users"."name")"#);
+/// assert_eq!(reverse(users.name).sql(), r#"REVERSE("users"."name")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn reverse<'a, V, E>(
@@ -1142,7 +1158,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: Textual,
 {
-    SQLExpr::new(SQL::func("REVERSE", expr.into_sql()))
+    SQLExpr::new(SQL::func("REVERSE", expr.into_expr_sql()))
 }
 
 /// Repeats a text value `n` times (`REPEAT`), on PostgreSQL and MySQL.
@@ -1164,7 +1180,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(repeat(users.name, 2).sql(), r#"REPEAT ("users"."name", $1)"#);
+/// assert_eq!(repeat(users.name, 2).sql(), r#"REPEAT("users"."name", $1)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn repeat<'a, V, E, N>(
@@ -1190,7 +1206,9 @@ where
 {
     SQLExpr::new(SQL::func(
         "REPEAT",
-        expr.into_sql().push(Token::COMMA).append(n.into_sql()),
+        expr.into_expr_sql()
+            .push(Token::COMMA)
+            .append(n.into_expr_sql()),
     ))
 }
 
@@ -1214,7 +1232,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let cond = starts_with(users.email, "admin");
-/// assert_eq!(cond.sql(), r#"STARTS_WITH ("users"."email", $1)"#);
+/// assert_eq!(cond.sql(), r#"STARTS_WITH("users"."email", $1)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn starts_with<'a, V, E, P>(
@@ -1239,7 +1257,9 @@ where
 {
     SQLExpr::new(SQL::func(
         "STARTS_WITH",
-        expr.into_sql().push(Token::COMMA).append(prefix.into_sql()),
+        expr.into_expr_sql()
+            .push(Token::COMMA)
+            .append(prefix.into_expr_sql()),
     ))
 }
 
@@ -1268,7 +1288,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// // SQLite
-/// assert_eq!(char_length(users.name).sql(), r#"LENGTH ("users"."name")"#);
+/// assert_eq!(char_length(users.name).sql(), r#"LENGTH("users"."name")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn char_length<'a, V, E>(
@@ -1288,7 +1308,7 @@ where
 {
     SQLExpr::new(SQL::func(
         <V::DialectMarker as DialectTypes>::CHAR_LENGTH_FN,
-        expr.into_sql(),
+        expr.into_expr_sql(),
     ))
 }
 
@@ -1312,7 +1332,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(octet_length(users.name).sql(), r#"OCTET_LENGTH ("users"."name")"#);
+/// assert_eq!(octet_length(users.name).sql(), r#"OCTET_LENGTH("users"."name")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn octet_length<'a, V, E>(
@@ -1330,7 +1350,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: LengthPolicy<V::DialectMarker>,
 {
-    SQLExpr::new(SQL::func("OCTET_LENGTH", expr.into_sql()))
+    SQLExpr::new(SQL::func("OCTET_LENGTH", expr.into_expr_sql()))
 }
 
 // =============================================================================
@@ -1360,7 +1380,7 @@ where
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// // Strip "(", ")" and "-".
 /// let digits = translate(users.name, "()-", "");
-/// assert_eq!(digits.sql(), r#"TRANSLATE ("users"."name", $1, $2)"#);
+/// assert_eq!(digits.sql(), r#"TRANSLATE("users"."name", $1, $2)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn translate<'a, V, E, F, T>(
@@ -1389,11 +1409,11 @@ where
 {
     SQLExpr::new(SQL::func(
         "TRANSLATE",
-        expr.into_sql()
+        expr.into_expr_sql()
             .push(Token::COMMA)
-            .append(from.into_sql())
+            .append(from.into_expr_sql())
             .push(Token::COMMA)
-            .append(to.into_sql()),
+            .append(to.into_expr_sql()),
     ))
 }
 
@@ -1422,7 +1442,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let cleaned = regexp_replace(users.name, "[^a-z]", "");
-/// assert_eq!(cleaned.sql(), r#"REGEXP_REPLACE ("users"."name", $1, $2)"#);
+/// assert_eq!(cleaned.sql(), r#"REGEXP_REPLACE("users"."name", $1, $2)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn regexp_replace<'a, V, E, P, R>(
@@ -1451,11 +1471,11 @@ where
 {
     SQLExpr::new(SQL::func(
         "REGEXP_REPLACE",
-        expr.into_sql()
+        expr.into_expr_sql()
             .push(Token::COMMA)
-            .append(pattern.into_sql())
+            .append(pattern.into_expr_sql())
             .push(Token::COMMA)
-            .append(replacement.into_sql()),
+            .append(replacement.into_expr_sql()),
     ))
 }
 
@@ -1483,7 +1503,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let digits = regexp_replace_flags(users.name, "[^0-9]", "", "g");
-/// assert_eq!(digits.sql(), r#"REGEXP_REPLACE ("users"."name", $1, $2, $3)"#);
+/// assert_eq!(digits.sql(), r#"REGEXP_REPLACE("users"."name", $1, $2, $3)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn regexp_replace_flags<'a, V, E, P, R, F>(
@@ -1516,13 +1536,13 @@ where
 {
     SQLExpr::new(SQL::func(
         "REGEXP_REPLACE",
-        expr.into_sql()
+        expr.into_expr_sql()
             .push(Token::COMMA)
-            .append(pattern.into_sql())
+            .append(pattern.into_expr_sql())
             .push(Token::COMMA)
-            .append(replacement.into_sql())
+            .append(replacement.into_expr_sql())
             .push(Token::COMMA)
-            .append(flags.into_sql()),
+            .append(flags.into_expr_sql()),
     ))
 }
 
@@ -1547,7 +1567,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let parts = regexp_match(users.email, "(.+)@(.+)");
-/// assert_eq!(parts.sql(), r#"REGEXP_MATCH ("users"."email", $1)"#);
+/// assert_eq!(parts.sql(), r#"REGEXP_MATCH("users"."email", $1)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn regexp_match<'a, V, E, P>(
@@ -1572,9 +1592,9 @@ where
 {
     SQLExpr::new(SQL::func(
         "REGEXP_MATCH",
-        expr.into_sql()
+        expr.into_expr_sql()
             .push(Token::COMMA)
-            .append(pattern.into_sql()),
+            .append(pattern.into_expr_sql()),
     ))
 }
 
@@ -1602,7 +1622,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let parts = regexp_match_flags(users.email, "(.+)@(.+)", "i");
-/// assert_eq!(parts.sql(), r#"REGEXP_MATCH ("users"."email", $1, $2)"#);
+/// assert_eq!(parts.sql(), r#"REGEXP_MATCH("users"."email", $1, $2)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn regexp_match_flags<'a, V, E, P, F>(
@@ -1631,10 +1651,10 @@ where
 {
     SQLExpr::new(SQL::func(
         "REGEXP_MATCH",
-        expr.into_sql()
+        expr.into_expr_sql()
             .push(Token::COMMA)
-            .append(pattern.into_sql())
+            .append(pattern.into_expr_sql())
             .push(Token::COMMA)
-            .append(flags.into_sql()),
+            .append(flags.into_expr_sql()),
     ))
 }

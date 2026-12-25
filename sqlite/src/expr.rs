@@ -8,8 +8,8 @@
 #[cfg(not(feature = "std"))]
 use crate::prelude::*;
 use crate::values::SQLiteValue;
-use drizzle_core::expr::{NonNull, SQLExpr, Scalar};
-use drizzle_core::{SQL, ToSQL};
+use drizzle_core::SQL;
+use drizzle_core::expr::{Expr, NonNull, SQLExpr, Scalar};
 use drizzle_types::sqlite::types::Integer;
 
 /// The `rowid` of a row, an `INTEGER` that decodes as `i64`.
@@ -41,10 +41,10 @@ pub fn row_id<'a>() -> SQLExpr<'a, SQLiteValue<'a>, Integer, NonNull, Scalar, ()
 /// # use drizzle_core::SQL;
 /// # use drizzle_sqlite::values::SQLiteValue;
 /// let expr = json(SQL::<SQLiteValue>::raw("metadata"));
-/// assert_eq!(expr.sql(), "json (metadata)");
+/// assert_eq!(expr.sql(), "json(metadata)");
 /// ```
-pub fn json<'a>(value: impl ToSQL<'a, SQLiteValue<'a>>) -> SQL<'a, SQLiteValue<'a>> {
-    SQL::func("json", value.to_sql())
+pub fn json<'a>(value: impl Expr<'a, SQLiteValue<'a>>) -> SQL<'a, SQLiteValue<'a>> {
+    SQL::func("json", value.into_expr_sql())
 }
 
 /// Wraps `value` in `jsonb(..)`, which checks that it is valid JSON and
@@ -57,10 +57,10 @@ pub fn json<'a>(value: impl ToSQL<'a, SQLiteValue<'a>>) -> SQL<'a, SQLiteValue<'
 /// # use drizzle_core::SQL;
 /// # use drizzle_sqlite::values::SQLiteValue;
 /// let expr = jsonb(SQL::<SQLiteValue>::raw("metadata"));
-/// assert_eq!(expr.sql(), "jsonb (metadata)");
+/// assert_eq!(expr.sql(), "jsonb(metadata)");
 /// ```
-pub fn jsonb<'a>(value: impl ToSQL<'a, SQLiteValue<'a>>) -> SQL<'a, SQLiteValue<'a>> {
-    SQL::func("jsonb", value.to_sql())
+pub fn jsonb<'a>(value: impl Expr<'a, SQLiteValue<'a>>) -> SQL<'a, SQLiteValue<'a>> {
+    SQL::func("jsonb", value.into_expr_sql())
 }
 
 /// Builds `left ->> field = value`: the JSON field `field` equals `value`.
@@ -80,10 +80,10 @@ pub fn jsonb<'a>(value: impl ToSQL<'a, SQLiteValue<'a>>) -> SQL<'a, SQLiteValue<
 /// ```
 pub fn json_eq<'a, L, R>(left: L, field: &'a str, value: R) -> SQL<'a, SQLiteValue<'a>>
 where
-    L: ToSQL<'a, SQLiteValue<'a>>,
+    L: Expr<'a, SQLiteValue<'a>>,
     R: Into<SQLiteValue<'a>>,
 {
-    left.to_sql()
+    left.into_expr_sql()
         .append(SQL::raw(" ->> "))
         .append(SQL::param(SQLiteValue::from(field)))
         .append(SQL::raw(" = "))
@@ -109,10 +109,10 @@ where
 /// ```
 pub fn json_ne<'a, L, R>(left: L, field: &'a str, value: R) -> SQL<'a, SQLiteValue<'a>>
 where
-    L: ToSQL<'a, SQLiteValue<'a>>,
+    L: Expr<'a, SQLiteValue<'a>>,
     R: Into<SQLiteValue<'a>>,
 {
-    left.to_sql()
+    left.into_expr_sql()
         .append(SQL::raw(" ->> "))
         .append(SQL::param(SQLiteValue::from(field)))
         .append(SQL::raw(" != "))
@@ -134,16 +134,16 @@ where
 /// # fn main() {
 /// let column = SQL::<SQLiteValue>::raw("metadata");
 /// let condition = json_contains(column, "$.preferences[0]", "dark_theme");
-/// assert_eq!(condition.sql(), "json_extract( metadata , ? ) = ?");
+/// assert_eq!(condition.sql(), "json_extract(metadata, ?) = ?");
 /// # }
 /// ```
 pub fn json_contains<'a, L, R>(left: L, path: &'a str, value: R) -> SQL<'a, SQLiteValue<'a>>
 where
-    L: ToSQL<'a, SQLiteValue<'a>>,
+    L: Expr<'a, SQLiteValue<'a>>,
     R: Into<SQLiteValue<'a>>,
 {
     SQL::raw("json_extract(")
-        .append(left.to_sql())
+        .append(left.into_expr_sql())
         .append(SQL::raw(", "))
         .append(SQL::param(SQLiteValue::from(path)))
         .append(SQL::raw(") = "))
@@ -161,15 +161,15 @@ where
 /// # fn main() {
 /// let column = SQL::<SQLiteValue>::raw("metadata");
 /// let condition = json_exists(column, "$.theme");
-/// assert_eq!(condition.sql(), "json_type( metadata , ? ) IS NOT NULL");
+/// assert_eq!(condition.sql(), "json_type(metadata, ?) IS NOT NULL");
 /// # }
 /// ```
 pub fn json_exists<'a, L>(left: L, path: &'a str) -> SQL<'a, SQLiteValue<'a>>
 where
-    L: ToSQL<'a, SQLiteValue<'a>>,
+    L: Expr<'a, SQLiteValue<'a>>,
 {
     SQL::raw("json_type(")
-        .append(left.to_sql())
+        .append(left.into_expr_sql())
         .append(SQL::raw(", "))
         .append(SQL::param(SQLiteValue::from(path)))
         .append(SQL::raw(") IS NOT NULL"))
@@ -186,15 +186,15 @@ where
 /// # fn main() {
 /// let column = SQL::<SQLiteValue>::raw("metadata");
 /// let condition = json_not_exists(column, "$.theme");
-/// assert_eq!(condition.sql(), "json_type( metadata , ? ) IS NULL");
+/// assert_eq!(condition.sql(), "json_type(metadata, ?) IS NULL");
 /// # }
 /// ```
 pub fn json_not_exists<'a, L>(left: L, path: &'a str) -> SQL<'a, SQLiteValue<'a>>
 where
-    L: ToSQL<'a, SQLiteValue<'a>>,
+    L: Expr<'a, SQLiteValue<'a>>,
 {
     SQL::raw("json_type(")
-        .append(left.to_sql())
+        .append(left.into_expr_sql())
         .append(SQL::raw(", "))
         .append(SQL::param(SQLiteValue::from(path)))
         .append(SQL::raw(") IS NULL"))
@@ -213,17 +213,17 @@ where
 /// let condition = json_array_contains(column, "$.preferences", "dark_theme");
 /// assert_eq!(
 ///     condition.sql(),
-///     "EXISTS(SELECT 1 FROM json_each( metadata , ? ) WHERE value = ? )"
+///     "EXISTS(SELECT 1 FROM json_each(metadata, ?) WHERE value = ?)"
 /// );
 /// # }
 /// ```
 pub fn json_array_contains<'a, L, R>(left: L, path: &'a str, value: R) -> SQL<'a, SQLiteValue<'a>>
 where
-    L: ToSQL<'a, SQLiteValue<'a>>,
+    L: Expr<'a, SQLiteValue<'a>>,
     R: Into<SQLiteValue<'a>>,
 {
     SQL::raw("EXISTS(SELECT 1 FROM json_each(")
-        .append(left.to_sql())
+        .append(left.into_expr_sql())
         .append(SQL::raw(", "))
         .append(SQL::param(SQLiteValue::from(path)))
         .append(SQL::raw(") WHERE value = "))
@@ -246,7 +246,7 @@ where
 /// # fn main() {
 /// let column = SQL::<SQLiteValue>::raw("metadata");
 /// let condition = json_object_contains_key(column, "$", "theme");
-/// assert_eq!(condition.sql(), "json_type( metadata , ? ) IS NOT NULL");
+/// assert_eq!(condition.sql(), "json_type(metadata, ?) IS NOT NULL");
 /// # }
 /// ```
 pub fn json_object_contains_key<'a, L>(
@@ -255,7 +255,7 @@ pub fn json_object_contains_key<'a, L>(
     key: &'a str,
 ) -> SQL<'a, SQLiteValue<'a>>
 where
-    L: ToSQL<'a, SQLiteValue<'a>>,
+    L: Expr<'a, SQLiteValue<'a>>,
 {
     let full_path = if path.ends_with('$') || path.is_empty() {
         format!("$.{key}")
@@ -264,7 +264,7 @@ where
     };
 
     SQL::raw("json_type(")
-        .append(left.to_sql())
+        .append(left.into_expr_sql())
         .append(SQL::raw(", "))
         .append(SQL::param(SQLiteValue::from(full_path)))
         .append(SQL::raw(") IS NOT NULL"))
@@ -286,17 +286,17 @@ where
 /// let condition = json_text_contains(column, "$.description", "user");
 /// assert_eq!(
 ///     condition.sql(),
-///     "instr(lower(json_extract( metadata , ? )), lower( ? )) > 0"
+///     "instr(lower(json_extract(metadata, ?)), lower(?)) > 0"
 /// );
 /// # }
 /// ```
 pub fn json_text_contains<'a, L, R>(left: L, path: &'a str, value: R) -> SQL<'a, SQLiteValue<'a>>
 where
-    L: ToSQL<'a, SQLiteValue<'a>>,
+    L: Expr<'a, SQLiteValue<'a>>,
     R: Into<SQLiteValue<'a>>,
 {
     SQL::raw("instr(lower(json_extract(")
-        .append(left.to_sql())
+        .append(left.into_expr_sql())
         .append(SQL::raw(", "))
         .append(SQL::param(SQLiteValue::from(path)))
         .append(SQL::raw(")), lower("))
@@ -314,15 +314,15 @@ where
 /// # use drizzle_sqlite::values::SQLiteValue;
 /// let column = SQL::<SQLiteValue>::raw("metadata");
 /// let condition = json_gt(column, "$.score", 85.0);
-/// assert_eq!(condition.sql(), "CAST(json_extract( metadata , ? ) AS NUMERIC) > ?");
+/// assert_eq!(condition.sql(), "CAST(json_extract(metadata, ?) AS NUMERIC) > ?");
 /// ```
 pub fn json_gt<'a, L, R>(left: L, path: &'a str, value: R) -> SQL<'a, SQLiteValue<'a>>
 where
-    L: ToSQL<'a, SQLiteValue<'a>>,
+    L: Expr<'a, SQLiteValue<'a>>,
     R: Into<SQLiteValue<'a>>,
 {
     SQL::raw("CAST(json_extract(")
-        .append(left.to_sql())
+        .append(left.into_expr_sql())
         .append(SQL::raw(", "))
         .append(SQL::param(SQLiteValue::from(path)))
         .append(SQL::raw(") AS NUMERIC) > "))
@@ -348,9 +348,9 @@ where
 /// ```
 pub fn json_extract<'a, L>(left: L, path: impl AsRef<str>) -> SQL<'a, SQLiteValue<'a>>
 where
-    L: ToSQL<'a, SQLiteValue<'a>>,
+    L: Expr<'a, SQLiteValue<'a>>,
 {
-    left.to_sql()
+    left.into_expr_sql()
         .append(SQL::raw(" ->> "))
         .append(SQL::param(SQLiteValue::from(path.as_ref().to_owned())))
 }
@@ -373,9 +373,9 @@ where
 /// ```
 pub fn json_extract_text<'a, L>(left: L, path: &'a str) -> SQL<'a, SQLiteValue<'a>>
 where
-    L: ToSQL<'a, SQLiteValue<'a>>,
+    L: Expr<'a, SQLiteValue<'a>>,
 {
-    left.to_sql()
+    left.into_expr_sql()
         .append(SQL::raw(" -> "))
         .append(SQL::param(SQLiteValue::from(path)))
 }
@@ -392,7 +392,7 @@ mod tests {
             "dark",
         );
 
-        assert_eq!(expression.sql(), "json_extract( ? , ? ) = ?");
+        assert_eq!(expression.sql(), "json_extract(?, ?) = ?");
         let document = SQLiteValue::from("document");
         let path = SQLiteValue::from("$.preferences['quoted']");
         let value = SQLiteValue::from("dark");
@@ -407,7 +407,7 @@ mod tests {
         let expression =
             json_object_contains_key(SQL::<SQLiteValue>::raw("metadata"), "$", "quote'key");
 
-        assert_eq!(expression.sql(), "json_type( metadata , ? ) IS NOT NULL");
+        assert_eq!(expression.sql(), "json_type(metadata, ?) IS NOT NULL");
         let path = SQLiteValue::from("$.quote'key");
         assert_eq!(expression.params().collect::<Vec<_>>(), vec![&path]);
     }

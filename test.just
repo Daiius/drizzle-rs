@@ -14,7 +14,7 @@ set windows-shell := ["pwsh", "-NoLogo", "-NoProfile", "-Command"]
 # Additive features shared across all SQLite drivers
 _sqlite-ext := "uuid,serde,arrayvec,compact-str,bytes,smallvec-types,chrono,time,jiff,query"
 # Additive features shared across all PostgreSQL drivers
-_pg-ext := "uuid,serde,arrayvec,compact-str,bytes,smallvec-types,chrono,time,jiff,cidr,geo-types,bit-vec,query"
+_pg-ext := "uuid,serde,arrayvec,compact-str,bytes,smallvec-types,chrono,time,jiff,rust-decimal,cidr,geo-types,bit-vec,query"
 # Additive features supported by the MySQL dialect and both adapters.
 _mysql-ext := "uuid,serde,arrayvec,compact-str,bytes,smallvec-types,chrono,time,jiff,rust-decimal,query"
 
@@ -75,6 +75,10 @@ no-std target="thumbv7em-none-eabihf":
     for crate in drizzle-core drizzle-types drizzle-sqlite drizzle-postgres drizzle-mysql drizzle; do
         echo "=== $crate"
         cargo check -p "$crate" --no-default-features --target "{{target}}"
+    done
+    for features in sqlite postgres mysql sqlite,postgres,mysql,serde; do
+        echo "=== schema and queries: $features"
+        cargo check -p drizzle-no-std-tests --features "$features" --target "{{target}}"
     done
 
 # Run bench-runner tests once outside feature-matrix unification

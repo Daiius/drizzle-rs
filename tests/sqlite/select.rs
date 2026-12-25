@@ -455,7 +455,7 @@ fn count_runs_and_nests_as_a_subquery(db: &mut TestDb<SimpleSchema>) {
         .r#where(lt(simple.id, db.count(simple)));
     assert_eq!(
         below_total.to_sql().sql(),
-        r#"SELECT "simple"."name" FROM "simple" WHERE "simple"."id" <(SELECT COUNT(*) FROM "simple")"#
+        r#"SELECT "simple"."name" FROM "simple" WHERE "simple"."id" < (SELECT COUNT(*) FROM "simple")"#
     );
     let names: Vec<String> = below_total.all();
     assert_eq!(names, ["alpha", "beta"]);
@@ -474,14 +474,8 @@ fn select_through_a_table_an_alias_or_a_derived_table(db: &mut TestDb<SimpleSche
     use crate::common::schema::sqlite::Simple;
     let SimpleSchema { simple } = schema;
 
-    struct It;
-    impl drizzle::core::Tag for It {
-        const NAME: &'static str = "it";
-    }
-    struct D;
-    impl drizzle::core::Tag for D {
-        const NAME: &'static str = "d";
-    }
+    tag!(It, "it");
+    tag!(D, "d");
 
     db.insert(simple)
         .values([InsertSimple::new("one").with_id(1)])

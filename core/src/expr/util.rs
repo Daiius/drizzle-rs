@@ -17,11 +17,18 @@ use crate::scope::ScopeOnly;
 /// [`AliasExt::alias`].
 ///
 /// Keeps the inner expression's SQL type, nullability and decoded Rust type,
-/// so an aliased column in a SELECT list still decodes to the right type.
+/// so an aliased column in a SELECT list still decodes to the right type. Only
+/// that list has the name: elsewhere, as in `order_by` or an operand, this is
+/// the expression itself.
 #[derive(Clone, Copy, Debug)]
 pub struct AliasedExpr<E> {
     pub(crate) expr: E,
     pub(crate) name: &'static str,
+}
+
+/// `expr AS "name"`, where `expr` may have a name already.
+fn renamed<'a, V: SQLParam + 'a>(expr: SQL<'a, V>, name: &'static str) -> SQL<'a, V> {
+    expr.parens_if_subquery().without_aliases().alias(name)
 }
 
 impl<'a, V, E> ToSQL<'a, V> for AliasedExpr<E>
@@ -30,11 +37,11 @@ where
     E: ToSQL<'a, V>,
 {
     fn to_sql(&self) -> SQL<'a, V> {
-        self.expr.to_sql().parens_if_subquery().alias(self.name)
+        renamed(self.expr.to_sql(), self.name)
     }
 
     fn into_sql(self) -> SQL<'a, V> {
-        self.expr.into_sql().parens_if_subquery().alias(self.name)
+        renamed(self.expr.into_sql(), self.name)
     }
 }
 
@@ -48,11 +55,11 @@ where
     type Aggregate = E::Aggregate;
 
     fn to_expr_sql(&self) -> SQL<'a, V> {
-        self.expr.to_expr_sql().alias(self.name)
+        self.expr.to_expr_sql()
     }
 
     fn into_expr_sql(self) -> SQL<'a, V> {
-        self.expr.into_expr_sql().alias(self.name)
+        self.expr.into_expr_sql()
     }
 }
 
@@ -66,6 +73,7 @@ impl<E: super::HasAggStatus> super::HasAggStatus for AliasedExpr<E> {
 
 impl<E: crate::row::ExprValueType> crate::row::ExprValueType for AliasedExpr<E> {
     type ValueType = E::ValueType;
+    type OrNull = E::OrNull;
 }
 
 impl<E> crate::row::IntoSelectTarget for AliasedExpr<E>
@@ -99,7 +107,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let n = count(users.id).alias("user_count");
-/// assert_eq!(n.to_sql().sql(), r#"COUNT ("users"."id") AS "user_count""#);
+/// assert_eq!(n.to_sql().sql(), r#"COUNT("users"."id") AS "user_count""#);
 /// ```
 pub trait AliasExt: Sized {
     /// Renames this expression: `expr AS "name"`.
@@ -139,7 +147,7 @@ impl<T: crate::row::ExprValueType> AliasExt for T {}
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let label = alias(upper(users.name), "label");
-/// assert_eq!(label.to_sql().sql(), r#"UPPER ("users"."name") AS "label""#);
+/// assert_eq!(label.to_sql().sql(), r#"UPPER("users"."name") AS "label""#);
 /// ```
 pub const fn alias<E>(expr: E, name: &'static str) -> AliasedExpr<E> {
     AliasedExpr { expr, name }
@@ -175,11 +183,11 @@ where
     Name: crate::Tag,
 {
     fn to_sql(&self) -> SQL<'a, V> {
-        self.expr.to_sql().parens_if_subquery().alias(Name::NAME)
+        renamed(self.expr.to_sql(), Name::NAME)
     }
 
     fn into_sql(self) -> SQL<'a, V> {
-        self.expr.into_sql().parens_if_subquery().alias(Name::NAME)
+        renamed(self.expr.into_sql(), Name::NAME)
     }
 }
 
@@ -198,11 +206,11 @@ where
     type Aggregate = E::Aggregate;
 
     fn to_expr_sql(&self) -> SQL<'a, V> {
-        self.expr.to_expr_sql().alias(Name::NAME)
+        self.expr.to_expr_sql()
     }
 
     fn into_expr_sql(self) -> SQL<'a, V> {
-        self.expr.into_expr_sql().alias(Name::NAME)
+        self.expr.into_expr_sql()
     }
 }
 
@@ -218,6 +226,7 @@ where
     E: crate::row::ExprValueType,
 {
     type ValueType = E::ValueType;
+    type OrNull = E::OrNull;
 }
 
 impl<E, Name> crate::row::IntoSelectTarget for NamedExpr<E, Name>
@@ -225,13 +234,6 @@ where
     E: crate::row::ExprValueType,
 {
     type Marker = crate::row::SelectCols<(Self,)>;
-}
-
-impl<E, Name> crate::row::GroupByIdentity for NamedExpr<E, Name>
-where
-    E: crate::row::GroupByIdentity,
-{
-    type Identity = E::Identity;
 }
 
 // =============================================================================
@@ -259,7 +261,7 @@ impl DialectSupports<feature::Typeof> for SQLiteDialect {}
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(typeof_(users.age).sql(), r#"TYPEOF ("users"."age")"#);
+/// assert_eq!(typeof_(users.age).sql(), r#"TYPEOF("users"."age")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn typeof_<'a, V, E>(
@@ -606,11 +608,11 @@ where
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// // Integer to SQLite REAL, using the type marker.
 /// let real = cast(users.age, Real::default());
-/// assert_eq!(real.sql(), r#"CAST ("users"."age" AS REAL)"#);
+/// assert_eq!(real.sql(), r#"CAST("users"."age" AS REAL)"#);
 ///
 /// // The same with an explicit type name.
 /// let real = cast::<_, _, Real>(users.age, "DOUBLE");
-/// assert_eq!(real.sql(), r#"CAST ("users"."age" AS DOUBLE)"#);
+/// assert_eq!(real.sql(), r#"CAST("users"."age" AS DOUBLE)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn cast<'a, V, E, Target>(
@@ -827,6 +829,10 @@ pub const fn excluded<C>(column: C) -> Excluded<C> {
 /// `EXCLUDED` is the proposed insert row, not a FROM source.
 impl<C> super::ExprSources for Excluded<C> {
     type Sources = ();
+}
+
+impl<C> super::HasAggStatus for Excluded<C> {
+    type Status = super::AllScalar;
 }
 
 impl<'a, V, C> Expr<'a, V> for Excluded<C>

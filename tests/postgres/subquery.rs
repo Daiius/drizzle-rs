@@ -15,20 +15,17 @@ fn test_with_subquery_parenthesization(db: &mut TestDb<SimpleSchema>) {
         simple: subquery_simple,
     } = SimpleSchema::new();
 
-    struct FilteredIdsTag;
-    impl drizzle::core::Tag for FilteredIdsTag {
-        const NAME: &'static str = "filtered_ids";
-    }
+    tag!(FilteredIdsTag, "filtered_ids");
 
     let filtered_ids = builder
         .select(subquery_simple.id)
         .from(subquery_simple)
         .r#where(gt(subquery_simple.id, 1))
-        .into_cte::<FilteredIdsTag>();
+        .into_cte(FilteredIdsTag);
 
     let with_subquery = builder
         .with(&filtered_ids)
-        .select(filtered_ids.id)
+        .select(filtered_ids.fields())
         .from(&filtered_ids);
     let cmp_sql = db
         .select(simple.id)
@@ -37,13 +34,13 @@ fn test_with_subquery_parenthesization(db: &mut TestDb<SimpleSchema>) {
         .to_sql()
         .sql();
     assert!(
-        cmp_sql.contains(r#""simple"."id" >(WITH "filtered_ids" AS"#),
+        cmp_sql.contains(r#""simple"."id" > (WITH "filtered_ids" AS"#),
         "sql: {cmp_sql}"
     );
 
     let with_subquery = builder
         .with(&filtered_ids)
-        .select(filtered_ids.id)
+        .select(filtered_ids.fields())
         .from(&filtered_ids);
     let in_sql = db
         .select(simple.id)
@@ -58,11 +55,11 @@ fn test_with_subquery_parenthesization(db: &mut TestDb<SimpleSchema>) {
 
     let with_subquery = builder
         .with(&filtered_ids)
-        .select(filtered_ids.id)
+        .select(filtered_ids.fields())
         .from(&filtered_ids);
     let func_sql = db.select(avg(with_subquery)).from(simple).to_sql().sql();
     assert!(
-        func_sql.contains(r#"AVG ((WITH "filtered_ids" AS"#),
+        func_sql.contains(r#"AVG(CAST((WITH "filtered_ids" AS"#),
         "sql: {func_sql}"
     );
 }

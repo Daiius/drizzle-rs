@@ -8,17 +8,37 @@
 
 use core::marker::PhantomData;
 
-use crate::expr::{AllScalar, Expr, HasAggStatus, Scalar};
+use crate::cte::CTEView;
+use crate::expr::{AllScalar, Expr, ExprSources, HasAggStatus, Null, Nullability, Scalar};
 use crate::row::{
-    ExprValueType, GroupByIdentity, HasSelectModel, IntoGroupBy, IntoSelectTarget, Scoped,
-    SelectCols, SelectStar,
+    ExprValueType, GroupByIdentity, GroupedBy, HasSelectModel, IntoGroupBy, IntoSelectTarget,
+    ListToTuple, Scoped, SelectCols, SelectStar, SelectedExpressionList,
 };
-use crate::{Cons, Nil, SQL, SQLColumnInfo, SQLParam, SQLSchemaType, SQLTable, Tag, ToSQL, Token};
+use crate::scope::{AliasKey, OuterQuery, SourcesIn};
+use crate::{
+    Concat, Cons, Nil, SQL, SQLColumnInfo, SQLParam, SQLSchemaType, SQLTable, Tag, ToSQL, Token,
+};
 
 mod private {
     pub trait Projection {}
-    pub trait Selection<'a, V: crate::SQLParam, Schema, Table> {}
+    pub trait Selection {}
     pub trait Output {}
+
+    impl<Marker, Scope, Used> Selection for crate::Scoped<Marker, Scope, Used> {}
+}
+
+/// The [`Tag`] `Name` as the name of a derived table or CTE.
+///
+/// Unlike in an aliased table, a primary key can repeat among the rows, so
+/// grouping by it does not make the other columns selectable.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DerivedName<Name>(PhantomData<Name>);
+
+impl<Name: Tag> Tag for DerivedName<Name> {
+    const NAME: &'static str = Name::NAME;
+    type Digits = Name::Digits;
+    type Keyed<Source> = Nil;
 }
 
 /// A complete SELECT used as a named source in another query:
@@ -46,7 +66,7 @@ where
     /// `query` must select exactly the columns described by `Projection`, in
     /// the same order, and must already satisfy the dialect builder's
     /// aggregate rules. Its scope is checked where the derived source is
-    /// used, through `Query`'s [`ExprSources`](crate::expr::ExprSources).
+    /// used, through `Query`'s [`ExprSources`].
     #[doc(hidden)]
     #[track_caller]
     pub unsafe fn new_unchecked(query: Query) -> Self {
@@ -60,11 +80,6 @@ where
     /// Returns the underlying query.
     pub const fn query(&self) -> &Query {
         &self.query
-    }
-
-    /// Returns the underlying query by value.
-    pub fn into_query(self) -> Query {
-        self.query
     }
 
     /// Returns the typed columns of this source, each rendered as
@@ -113,12 +128,23 @@ where
 }
 
 // A derived source is looked up in scope by its alias name.
-impl<V: SQLParam, Name, Projection, Query: crate::expr::ExprSources> crate::scope::ScopeEntry
+impl<V: SQLParam, Name, Projection, Query: ExprSources> crate::scope::ScopeEntry
     for Derived<'_, V, Name, Projection, Query>
 {
-    type Key = crate::scope::AliasKey<Name>;
+    type Key = AliasKey<DerivedName<Name>>;
     type Nullable = crate::expr::NonNull;
     type Sources = Query::Sources;
+}
+
+impl<V, Name, Projection, Query> crate::scope::SourceColumns
+    for Derived<'_, V, Name, Projection, Query>
+where
+    V: SQLParam,
+    Name: Tag,
+    Projection: DerivedProjection<Name>,
+{
+    type Columns = Projection::Columns;
+    type Owner = Projection::Owner;
 }
 
 impl<'a, V, Name, Projection, Query> HasSelectModel for Derived<'a, V, Name, Projection, Query>
@@ -137,6 +163,10 @@ where
 pub trait DerivedProjection<Name: Tag>: private::Projection {
     /// The typed columns returned by [`Derived::fields`].
     type Fields;
+    /// The typed columns as a `Cons` list.
+    type Columns;
+    /// The type the columns are [`ColumnOf`](crate::traits::ColumnOf).
+    type Owner;
     /// The row type of `SELECT *` from the derived source.
     type Row;
 
@@ -154,19 +184,25 @@ pub trait DerivedProjection<Name: Tag>: private::Projection {
     fn fields() -> Self::Fields;
 }
 
-/// Select markers whose query can become a derived source.
+/// Select markers whose query can become a derived source or a CTE.
 ///
-/// The single-table `SELECT *` implementation deliberately matches only an
-/// exact one-table scope. After a join, `SELECT *` contains more columns and
-/// cannot soundly expose the last joined table as its complete projection.
+/// `Proof` is a witness type the compiler infers.
+///
+/// The `SELECT *` implementations deliberately match only an exact one-source
+/// scope. After a join, `SELECT *` contains more columns and cannot soundly
+/// expose the last joined table as its complete projection.
 #[doc(hidden)]
-pub trait DerivedSelection<'a, V: SQLParam, Schema, Table>:
-    private::Selection<'a, V, Schema, Table>
-{
+#[diagnostic::on_unimplemented(
+    message = "this selection cannot become a derived table or a CTE",
+    label = "its columns do not have distinct names and types",
+    note = "select a column or a tuple of columns; `select(())` works for a query of one table",
+    note = "name computed expressions with `.named::<Tag>()`"
+)]
+pub trait DerivedSelection<'a, V: SQLParam, Schema, Table, Proof>: private::Selection {
     type Projection;
 }
 
-impl<'a, V, Schema, Table, Used> DerivedSelection<'a, V, Schema, Table>
+impl<'a, V, Schema, Table, Used> DerivedSelection<'a, V, Schema, Table, ()>
     for Scoped<SelectStar, Cons<Table, Nil>, Used>
 where
     V: SQLParam + 'a,
@@ -176,18 +212,18 @@ where
     type Projection = TableProjection<'a, V, Schema, Table>;
 }
 
-impl<'a, V, Schema, Table, Used> private::Selection<'a, V, Schema, Table>
-    for Scoped<SelectStar, Cons<Table, Nil>, Used>
+impl<'a, V, Schema, Name, Projection, Query, Used>
+    DerivedSelection<'a, V, Schema, Derived<'a, V, Name, Projection, Query>, ()>
+    for Scoped<SelectStar, Cons<Derived<'a, V, Name, Projection, Query>, Nil>, Used>
 where
-    V: SQLParam + 'a,
-    Schema: SQLSchemaType,
-    Table: SQLTable<'a, Schema, V>,
+    V: SQLParam,
 {
+    type Projection = Projection;
 }
 
 impl<'a, V, Schema, Name, Projection, Query, Used>
-    DerivedSelection<'a, V, Schema, Derived<'a, V, Name, Projection, Query>>
-    for Scoped<SelectStar, Cons<Derived<'a, V, Name, Projection, Query>, Nil>, Used>
+    DerivedSelection<'a, V, Schema, &CTEView<'a, V, Name, Projection, Query>, ()>
+    for Scoped<SelectStar, Cons<&CTEView<'a, V, Name, Projection, Query>, Nil>, Used>
 where
     V: SQLParam,
     Name: Tag,
@@ -196,53 +232,91 @@ where
     type Projection = Projection;
 }
 
-impl<'a, V, Schema, Name, Projection, Query, Used>
-    private::Selection<'a, V, Schema, Derived<'a, V, Name, Projection, Query>>
-    for Scoped<SelectStar, Cons<Derived<'a, V, Name, Projection, Query>, Nil>, Used>
+impl<'a, V, Schema, Table, Columns, Scope, Used, Proof>
+    DerivedSelection<'a, V, Schema, Table, Proof> for Scoped<SelectCols<Columns>, Scope, Used>
 where
     V: SQLParam,
-    Name: Tag,
-    Projection: DerivedProjection<Name>,
+    Columns: SelectedExpressionList,
+    Scope: Concat<OuterQuery>,
+    Columns::Expressions: OutputsIn<Scope::Output, Proof>,
+    <Columns::Expressions as OutputsIn<Scope::Output, Proof>>::Outputs: ListToTuple,
 {
+    type Projection = SelectCols<
+        <<Columns::Expressions as OutputsIn<Scope::Output, Proof>>::Outputs as ListToTuple>::Tuple,
+    >;
 }
 
-impl<'a, V, Schema, Table, Columns, Scope, Used> DerivedSelection<'a, V, Schema, Table>
-    for Scoped<SelectCols<Columns>, Scope, Used>
+/// The output columns of a SELECT list evaluated in `Scope`: each expression,
+/// or [`OuterJoinOutput`] of it when an outer join can make it NULL.
+#[doc(hidden)]
+pub trait OutputsIn<Scope, Proof> {
+    type Outputs: crate::TypeSet;
+}
+
+impl<Scope> OutputsIn<Scope, ()> for Nil {
+    type Outputs = Self;
+}
+
+impl<Head, Tail, Scope, HeadProof, TailProof> OutputsIn<Scope, (HeadProof, TailProof)>
+    for Cons<Head, Tail>
+where
+    Head: ExprSources,
+    Head::Sources: SourcesIn<Scope, HeadProof>,
+    Tail: OutputsIn<Scope, TailProof>,
+{
+    type Outputs = Cons<
+        <<Head::Sources as SourcesIn<Scope, HeadProof>>::Nullable as Nullability>::Pick<
+            Head,
+            OuterJoinOutput<Head>,
+        >,
+        Tail::Outputs,
+    >;
+}
+
+/// An output column of a derived table that an outer join inside it can leave
+/// NULL. It is the expression `E`, always nullable.
+#[doc(hidden)]
+pub struct OuterJoinOutput<E>(PhantomData<E>);
+
+impl<'a, V, E> ToSQL<'a, V> for OuterJoinOutput<E>
 where
     V: SQLParam,
+    E: ProjectionOutput,
 {
-    type Projection = Self;
-}
-
-impl<'a, V, Schema, Table, Columns, Scope, Used> private::Selection<'a, V, Schema, Table>
-    for Scoped<SelectCols<Columns>, Scope, Used>
-where
-    V: SQLParam,
-{
-}
-
-impl<Name, Marker, Scope, Used> DerivedProjection<Name> for Scoped<Marker, Scope, Used>
-where
-    Name: Tag,
-    Marker: DerivedProjection<Name>,
-{
-    type Fields = Marker::Fields;
-    type Row = Marker::Row;
-
-    const COLUMN_COUNT: usize = Marker::COLUMN_COUNT;
-
-    fn validate() {
-        Marker::validate();
+    fn to_sql(&self) -> SQL<'a, V> {
+        SQL::ident(E::output_name())
     }
-
-    fn fields() -> Self::Fields {
-        Marker::fields()
-    }
 }
 
-impl<Marker, Scope, Used> private::Projection for Scoped<Marker, Scope, Used> where
-    Marker: private::Projection
+impl<'a, V, E> Expr<'a, V> for OuterJoinOutput<E>
+where
+    V: SQLParam + 'a,
+    E: ProjectionOutput + Expr<'a, V>,
 {
+    type SQLType = E::SQLType;
+    type Nullable = Null;
+    type Aggregate = Scalar;
+}
+
+impl<E: ExprValueType> ExprValueType for OuterJoinOutput<E> {
+    type ValueType = E::OrNull;
+    type OrNull = E::OrNull;
+}
+
+impl<E: ExprSources> ExprSources for OuterJoinOutput<E> {
+    type Sources = E::Sources;
+}
+
+impl<E> HasAggStatus for OuterJoinOutput<E> {
+    type Status = AllScalar;
+}
+
+impl<E: ProjectionOutput> private::Output for OuterJoinOutput<E> {}
+
+impl<E: ProjectionOutput> ProjectionOutput for OuterJoinOutput<E> {
+    fn output_name() -> &'static str {
+        E::output_name()
+    }
 }
 
 /// Projection marker used when a dialect has proven that `SELECT *` comes from
@@ -258,17 +332,25 @@ where
     Schema: SQLSchemaType,
     Name: Tag + 'static,
     Table: SQLTable<'a, Schema, V> + HasSelectModel,
-    Table::Aliased<Name>: HasSelectModel<SelectModel = Table::SelectModel>,
+    Table::Aliased<DerivedName<Name>>:
+        HasSelectModel<SelectModel = Table::SelectModel> + crate::scope::SourceColumns,
 {
-    type Fields = Table::Aliased<Name>;
+    type Fields = Table::Aliased<DerivedName<Name>>;
+    type Columns = <Table::Aliased<DerivedName<Name>> as crate::scope::SourceColumns>::Columns;
+    type Owner = Table::Aliased<DerivedName<Name>>;
     type Row = Table::SelectModel;
 
     const COLUMN_COUNT: usize = Table::COLUMN_COUNT;
 
     fn fields() -> Self::Fields {
-        Table::alias::<Name>()
+        Table::alias::<DerivedName<Name>>()
     }
 }
+
+/// Owns the columns of the derived table or CTE named `Name`.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DerivedColumns<Name>(PhantomData<Name>);
 
 /// A column of a derived source named `Name`, rendered as
 /// `"name"."output"`.
@@ -321,6 +403,7 @@ where
     Output: ProjectionOutput + ExprValueType,
 {
     type ValueType = Output::ValueType;
+    type OrNull = Output::OrNull;
 }
 
 impl<Name, Output> IntoSelectTarget for DerivedField<Name, Output>
@@ -347,16 +430,27 @@ where
     type Identity = Self;
 }
 
-impl<'a, V, Name, Output, Projection, Query>
-    crate::traits::ColumnOf<Derived<'a, V, Name, Projection, Query>> for DerivedField<Name, Output>
-where
-    V: SQLParam,
-{
-}
+impl<Name, Output> crate::traits::ColumnOf<DerivedColumns<Name>> for DerivedField<Name, Output> {}
 
 // A derived field reads the derived source named `Name`.
-impl<Name, Output> crate::expr::ExprSources for DerivedField<Name, Output> {
-    type Sources = crate::scope::Src<crate::scope::AliasKey<Name>>;
+impl<Name, Output> ExprSources for DerivedField<Name, Output> {
+    type Sources = crate::scope::Src<AliasKey<DerivedName<Name>>, Self>;
+}
+
+impl<Name, Output> crate::scope::KeyedColumn for DerivedField<Name, Output>
+where
+    Output: crate::scope::KeyedColumn<Key: crate::scope::DerivedKey<Name>>,
+{
+    type Key = <Output::Key as crate::scope::DerivedKey<Name>>::Key;
+}
+
+impl<E: crate::scope::KeyedColumn> crate::scope::KeyedColumn for OuterJoinOutput<E> {
+    type Key = E::Key;
+}
+
+// Its name tells it from the other outputs.
+impl<E, Name> crate::scope::KeyedColumn for crate::expr::NamedExpr<E, Name> {
+    type Key = crate::scope::ColumnKey<AliasKey<Name>, AliasKey<Name>, Nil>;
 }
 
 impl<'a, V, Name, Output> IntoGroupBy<'a, V> for DerivedField<Name, Output>
@@ -365,7 +459,7 @@ where
     Name: Tag,
     Output: ProjectionOutput,
 {
-    type Columns = Cons<Self, Nil>;
+    type Grouped = GroupedBy<Nil, Cons<Self, Nil>>;
 }
 
 /// Supplies the static output name for one SELECT expression.
@@ -422,6 +516,8 @@ macro_rules! impl_derived_projection_tuple {
             $($output: ProjectionOutput + ExprValueType,)+
         {
             type Fields = ($(DerivedField<Name, $output>,)+);
+            type Columns = impl_derived_projection_tuple!(@cons Name $($output),+);
+            type Owner = DerivedColumns<Name>;
             type Row = ($(<$output as ExprValueType>::ValueType,)+);
 
             const COLUMN_COUNT: usize = impl_derived_projection_tuple!(@count $($output),+);
@@ -454,38 +550,16 @@ macro_rules! impl_derived_projection_tuple {
         {
         }
     };
+    (@cons $name:ident $head:ident) => { Cons<DerivedField<$name, $head>, Nil> };
+    (@cons $name:ident $head:ident, $($tail:ident),+) => {
+        Cons<DerivedField<$name, $head>, impl_derived_projection_tuple!(@cons $name $($tail),+)>
+    };
     (@count $head:ident $(,$tail:ident)*) => {
         1usize $(+ { let _ = stringify!($tail); 1usize })*
     };
 }
 
-with_col_sizes_8!(impl_derived_projection_tuple);
-
-#[cfg(any(
-    feature = "col16",
-    feature = "col32",
-    feature = "col64",
-    feature = "col128",
-    feature = "col200"
-))]
-with_col_sizes_16!(impl_derived_projection_tuple);
-
-#[cfg(any(
-    feature = "col32",
-    feature = "col64",
-    feature = "col128",
-    feature = "col200"
-))]
-with_col_sizes_32!(impl_derived_projection_tuple);
-
-#[cfg(any(feature = "col64", feature = "col128", feature = "col200"))]
-with_col_sizes_64!(impl_derived_projection_tuple);
-
-#[cfg(any(feature = "col128", feature = "col200"))]
-with_col_sizes_128!(impl_derived_projection_tuple);
-
-#[cfg(feature = "col200")]
-with_col_sizes_200!(impl_derived_projection_tuple);
+with_col_sizes!(impl_derived_projection_tuple);
 
 #[cfg(test)]
 mod tests {
@@ -500,11 +574,7 @@ mod tests {
         type DialectMarker = SQLiteDialect;
     }
 
-    struct Alias;
-
-    impl Tag for Alias {
-        const NAME: &'static str = "alias";
-    }
+    crate::tag!(Alias, "alias");
 
     struct First;
     struct Second;
@@ -526,10 +596,12 @@ mod tests {
 
     impl ExprValueType for First {
         type ValueType = i32;
+        type OrNull = Option<i32>;
     }
 
     impl ExprValueType for Second {
         type ValueType = i32;
+        type OrNull = Option<i32>;
     }
 
     #[test]

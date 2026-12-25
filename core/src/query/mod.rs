@@ -23,12 +23,15 @@ pub use builder::{
     IntoColumnSelection, JsonColumnProjection, JsonProjectionKind, NoLimit, NoOrderBy, NoWhere,
     PartialColumns, QueryBuilder, QueryTable, ResolveSelect,
 };
+pub use deser::decode_postgres_bytea;
 pub use deser::{
-    DeserializeStore, FromJsonColumn, FromJsonField, FromJsonObject, JsonBool, JsonObjectDecoder,
-    JsonOptionalBool, JsonQueryRow, RawJson,
+    DeserializeStore, FromJsonColumn, FromJsonField, FromJsonObject, JsonObjectDecoder, RawJson,
 };
 #[doc(hidden)]
-pub use deser::{decode_enum_value, decode_json_bytes, decode_json_text, decode_postgres_bytea};
+pub use deser::{
+    decode_bool, decode_column, decode_enum, decode_json_text, decode_nullable_column, decode_text,
+    deserialize_row,
+};
 pub use handle::RelationHandle;
 pub use row::QueryRow;
 pub use sql::{RelCardinality, RenderRelations, RenderedRelation, build_query_sql};

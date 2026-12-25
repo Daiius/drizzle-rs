@@ -15,15 +15,6 @@ macro_rules! seq_types {
     };
 }
 
-/// Recursive accumulator for dual-type callbacks.
-macro_rules! seq_dual {
-    (@acc $callback:ident [$($sa:ident),*] [$($da:ident),*]) => {};
-    (@acc $callback:ident [$($sa:ident),*] [$($da:ident),*] ($s:ident, $d:ident) $($rest:tt)*) => {
-        $callback!($($sa,)* $s; $($da,)* $d);
-        seq_dual!(@acc $callback [$($sa,)* $s] [$($da,)* $d] $($rest)*);
-    };
-}
-
 /// Recursive accumulator for type+index callbacks.
 macro_rules! seq_tuples {
     (@acc $callback:ident [$($aT:ident),*] [$($ai:tt),*]) => {};
@@ -36,24 +27,6 @@ macro_rules! seq_tuples {
     };
     (@from $callback:ident [$($aT:ident),*] [$($ai:tt),*]; $($pairs:tt)+) => {
         seq_tuples!(@acc $callback [$($aT),*] [$($ai),*] $($pairs)+);
-    };
-}
-
-// =============================================================================
-// Constraint tuple macros (used by constraint.rs)
-// =============================================================================
-
-/// Calls `$callback!(T0)`, ..., `$callback!(T0, ..., T15)` for arities 1..16.
-macro_rules! with_tuple_sizes {
-    ($callback:ident) => {
-        seq_types!(@acc $callback [] T0 T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12 T13 T14 T15);
-    };
-}
-
-/// Calls `$callback!(S0; D0)`, ..., `$callback!(S0..S15; D0..D15)` for arities 1..16.
-macro_rules! with_dual_tuple_sizes {
-    ($callback:ident) => {
-        seq_dual!(@acc $callback [] [] (S0,D0) (S1,D1) (S2,D2) (S3,D3) (S4,D4) (S5,D5) (S6,D6) (S7,D7) (S8,D8) (S9,D9) (S10,D10) (S11,D11) (S12,D12) (S13,D13) (S14,D14) (S15,D15));
     };
 }
 
@@ -97,7 +70,14 @@ macro_rules! impl_tosql_tuple {
             /// The items joined with commas. A subquery item is wrapped in
             /// parentheses, as a select list or `VALUES` row needs it.
             fn to_sql(&self) -> SQL<'a, V> {
-                SQL::join([$(self.$idx.to_sql().parens_if_subquery(),)+], Token::COMMA)
+                let mut sql = SQL::with_capacity_chunks(0 $(+ { _ = $idx; 2 })+ - 1);
+                $(
+                    if $idx > 0 {
+                        sql.push_mut(Token::COMMA);
+                    }
+                    sql.append_mut(self.$idx.to_sql().parens_if_subquery());
+                )+
+                sql
             }
         }
     };
@@ -238,34 +218,45 @@ macro_rules! with_col_sizes_200 {
     };
 }
 
+/// Calls `$callback!` for every arity from 9 up to the largest enabled `colN`
+/// feature.
+macro_rules! with_col_sizes_above_8 {
+    ($callback:ident) => {
+        #[cfg(any(
+            feature = "col16",
+            feature = "col32",
+            feature = "col64",
+            feature = "col128",
+            feature = "col200"
+        ))]
+        with_col_sizes_16!($callback);
+        #[cfg(any(
+            feature = "col32",
+            feature = "col64",
+            feature = "col128",
+            feature = "col200"
+        ))]
+        with_col_sizes_32!($callback);
+        #[cfg(any(feature = "col64", feature = "col128", feature = "col200"))]
+        with_col_sizes_64!($callback);
+        #[cfg(any(feature = "col128", feature = "col200"))]
+        with_col_sizes_128!($callback);
+        #[cfg(feature = "col200")]
+        with_col_sizes_200!($callback);
+    };
+}
+
+/// Calls `$callback!` for every arity from 1 up to the largest enabled `colN`
+/// feature.
+macro_rules! with_col_sizes {
+    ($callback:ident) => {
+        with_col_sizes_8!($callback);
+        with_col_sizes_above_8!($callback);
+    };
+}
+
 // =============================================================================
 // Feature-gated invocations
 // =============================================================================
 
-with_col_sizes_8!(impl_tosql_tuple);
-
-#[cfg(any(
-    feature = "col16",
-    feature = "col32",
-    feature = "col64",
-    feature = "col128",
-    feature = "col200"
-))]
-with_col_sizes_16!(impl_tosql_tuple);
-
-#[cfg(any(
-    feature = "col32",
-    feature = "col64",
-    feature = "col128",
-    feature = "col200"
-))]
-with_col_sizes_32!(impl_tosql_tuple);
-
-#[cfg(any(feature = "col64", feature = "col128", feature = "col200"))]
-with_col_sizes_64!(impl_tosql_tuple);
-
-#[cfg(any(feature = "col128", feature = "col200"))]
-with_col_sizes_128!(impl_tosql_tuple);
-
-#[cfg(feature = "col200")]
-with_col_sizes_200!(impl_tosql_tuple);
+with_col_sizes!(impl_tosql_tuple);

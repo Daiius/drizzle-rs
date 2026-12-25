@@ -19,6 +19,7 @@ pub mod joins;
 pub mod json;
 pub mod migrations;
 pub mod parameters;
+pub mod pragma;
 #[cfg(feature = "query")]
 pub mod query;
 pub mod schema;
@@ -26,6 +27,8 @@ pub mod seed;
 pub mod select;
 pub mod shared_contracts;
 pub mod sql_generation;
+#[cfg(any(feature = "d1", feature = "durable"))]
+pub mod sqlite_row;
 pub mod subquery;
 pub mod transaction;
 pub mod types;

@@ -160,7 +160,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(date(users.created_at).sql(), r#"DATE ("users"."created_at")"#);
+/// assert_eq!(date(users.created_at).sql(), r#"DATE("users"."created_at")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn date<'a, V, E>(
@@ -172,7 +172,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: Temporal,
 {
-    SQLExpr::new(SQL::func("DATE", expr.into_sql()))
+    SQLExpr::new(SQL::func("DATE", expr.into_expr_sql()))
 }
 
 /// The time part of a time value (`TIME`), on SQLite.
@@ -194,7 +194,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(time(users.created_at).sql(), r#"TIME ("users"."created_at")"#);
+/// assert_eq!(time(users.created_at).sql(), r#"TIME("users"."created_at")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn time<'a, V, E>(
@@ -206,7 +206,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: Temporal,
 {
-    SQLExpr::new(SQL::func("TIME", expr.into_sql()))
+    SQLExpr::new(SQL::func("TIME", expr.into_expr_sql()))
 }
 
 /// A time value as `YYYY-MM-DD HH:MM:SS` (`DATETIME`), on SQLite.
@@ -228,7 +228,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(datetime(users.created_at).sql(), r#"DATETIME ("users"."created_at")"#);
+/// assert_eq!(datetime(users.created_at).sql(), r#"DATETIME("users"."created_at")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn datetime<'a, V, E>(
@@ -247,7 +247,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: Temporal,
 {
-    SQLExpr::new(SQL::func("DATETIME", expr.into_sql()))
+    SQLExpr::new(SQL::func("DATETIME", expr.into_expr_sql()))
 }
 
 /// Formats a time value as text (`STRFTIME(format, expr)`), on SQLite.
@@ -274,7 +274,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let day = strftime("%Y-%m-%d", users.created_at);
-/// assert_eq!(day.sql(), r#"STRFTIME (?, "users"."created_at")"#);
+/// assert_eq!(day.sql(), r#"STRFTIME(?, "users"."created_at")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn strftime<'a, V, F, E>(
@@ -298,7 +298,10 @@ where
 {
     SQLExpr::new(SQL::func(
         "STRFTIME",
-        format.into_sql().push(Token::COMMA).append(expr.into_sql()),
+        format
+            .into_expr_sql()
+            .push(Token::COMMA)
+            .append(expr.into_expr_sql()),
     ))
 }
 
@@ -321,7 +324,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(julianday(users.created_at).sql(), r#"JULIANDAY ("users"."created_at")"#);
+/// assert_eq!(julianday(users.created_at).sql(), r#"JULIANDAY("users"."created_at")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn julianday<'a, V, E>(
@@ -333,7 +336,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: Temporal,
 {
-    SQLExpr::new(SQL::func("JULIANDAY", expr.into_sql()))
+    SQLExpr::new(SQL::func("JULIANDAY", expr.into_expr_sql()))
 }
 
 /// A time value as seconds since 1970-01-01 (`UNIXEPOCH`), on SQLite 3.38+.
@@ -355,7 +358,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(unixepoch(users.created_at).sql(), r#"UNIXEPOCH ("users"."created_at")"#);
+/// assert_eq!(unixepoch(users.created_at).sql(), r#"UNIXEPOCH("users"."created_at")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn unixepoch<'a, V, E>(
@@ -367,7 +370,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: Temporal,
 {
-    SQLExpr::new(SQL::func("UNIXEPOCH", expr.into_sql()))
+    SQLExpr::new(SQL::func("UNIXEPOCH", expr.into_expr_sql()))
 }
 
 // =============================================================================
@@ -426,7 +429,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let month = date_trunc("month", users.created_at);
-/// assert_eq!(month.sql(), r#"DATE_TRUNC ($1, "users"."created_at")"#);
+/// assert_eq!(month.sql(), r#"DATE_TRUNC($1, "users"."created_at")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn date_trunc<'a, V, P, E>(
@@ -451,9 +454,9 @@ where
     SQLExpr::new(SQL::func(
         "DATE_TRUNC",
         precision
-            .into_sql()
+            .into_expr_sql()
             .push(Token::COMMA)
-            .append(expr.into_sql()),
+            .append(expr.into_expr_sql()),
     ))
 }
 
@@ -482,7 +485,7 @@ where
 /// let year = extract("YEAR", users.created_at);
 /// assert_eq!(
 ///     year.sql(),
-///     r#"CAST (EXTRACT( YEAR FROM "users"."created_at") AS DOUBLE PRECISION)"#
+///     r#"CAST(EXTRACT(YEAR FROM "users"."created_at") AS DOUBLE PRECISION)"#
 /// );
 /// ```
 #[allow(clippy::type_complexity)]
@@ -499,10 +502,11 @@ where
 {
     // EXTRACT uses special syntax: EXTRACT(field FROM timestamp). PostgreSQL 14+
     // returns NUMERIC, so the result is cast to the declared double type.
-    let extracted = SQL::raw("EXTRACT(")
+    let extracted = SQL::raw("EXTRACT")
+        .push(Token::LPAREN)
         .append(SQL::raw(field))
         .append(SQL::raw(" FROM "))
-        .append(expr.into_sql())
+        .append(expr.into_expr_sql())
         .push(Token::RPAREN);
     SQLExpr::new(SQL::func(
         "CAST",
@@ -532,7 +536,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let account_age = age(now(), users.created_at);
-/// assert_eq!(account_age.sql(), r#"AGE (NOW(), "users"."created_at")"#);
+/// assert_eq!(account_age.sql(), r#"AGE(NOW(), "users"."created_at")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn age<'a, V, E1, E2>(
@@ -558,9 +562,9 @@ where
     SQLExpr::new(SQL::func(
         "AGE",
         timestamp1
-            .into_sql()
+            .into_expr_sql()
             .push(Token::COMMA)
-            .append(timestamp2.into_sql()),
+            .append(timestamp2.into_expr_sql()),
     ))
 }
 
@@ -585,7 +589,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let day = to_char(users.created_at, "YYYY-MM-DD");
-/// assert_eq!(day.sql(), r#"TO_CHAR ("users"."created_at", $1)"#);
+/// assert_eq!(day.sql(), r#"TO_CHAR("users"."created_at", $1)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn to_char<'a, V, E, F>(
@@ -609,7 +613,9 @@ where
 {
     SQLExpr::new(SQL::func(
         "TO_CHAR",
-        expr.into_sql().push(Token::COMMA).append(format.into_sql()),
+        expr.into_expr_sql()
+            .push(Token::COMMA)
+            .append(format.into_expr_sql()),
     ))
 }
 
@@ -632,7 +638,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(to_timestamp(users.age).sql(), r#"TO_TIMESTAMP ("users"."age")"#);
+/// assert_eq!(to_timestamp(users.age).sql(), r#"TO_TIMESTAMP("users"."age")"#);
 /// ```
 pub fn to_timestamp<'a, V, E>(
     expr: E,
@@ -643,7 +649,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: Numeric,
 {
-    SQLExpr::new(SQL::func("TO_TIMESTAMP", expr.into_sql()))
+    SQLExpr::new(SQL::func("TO_TIMESTAMP", expr.into_expr_sql()))
 }
 
 // =============================================================================
@@ -670,7 +676,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let d = to_date::<Value, _, _>("2024-01-15", "YYYY-MM-DD");
-/// assert_eq!(d.sql(), "TO_DATE ($1, $2)");
+/// assert_eq!(d.sql(), "TO_DATE($1, $2)");
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn to_date<'a, V, E, F>(
@@ -694,7 +700,9 @@ where
 {
     SQLExpr::new(SQL::func(
         "TO_DATE",
-        expr.into_sql().push(Token::COMMA).append(format.into_sql()),
+        expr.into_expr_sql()
+            .push(Token::COMMA)
+            .append(format.into_expr_sql()),
     ))
 }
 
@@ -718,7 +726,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let n = to_number(users.name, "9G999D99");
-/// assert_eq!(n.sql(), r#"TO_NUMBER ("users"."name", $1)"#);
+/// assert_eq!(n.sql(), r#"TO_NUMBER("users"."name", $1)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn to_number<'a, V, E, F>(
@@ -742,7 +750,9 @@ where
 {
     SQLExpr::new(SQL::func(
         "TO_NUMBER",
-        expr.into_sql().push(Token::COMMA).append(format.into_sql()),
+        expr.into_expr_sql()
+            .push(Token::COMMA)
+            .append(format.into_expr_sql()),
     ))
 }
 
@@ -774,7 +784,7 @@ where
 /// let bucket = date_bin("15 minutes", users.created_at, localtimestamp());
 /// assert_eq!(
 ///     bucket.sql(),
-///     r#"DATE_BIN (CAST ($1 AS INTERVAL), "users"."created_at", LOCALTIMESTAMP)"#
+///     r#"DATE_BIN(CAST($1 AS INTERVAL), "users"."created_at", LOCALTIMESTAMP)"#
 /// );
 /// ```
 #[allow(clippy::type_complexity)]
@@ -806,11 +816,11 @@ where
     // prepare time, so the cast keeps the bound and inferred types aligned.
     SQLExpr::new(SQL::func(
         "DATE_BIN",
-        super::math::pg_cast(stride.into_sql(), "INTERVAL")
+        super::math::pg_cast(stride.into_expr_sql(), "INTERVAL")
             .push(Token::COMMA)
-            .append(source.into_sql())
+            .append(source.into_expr_sql())
             .push(Token::COMMA)
-            .append(origin.into_sql()),
+            .append(origin.into_expr_sql()),
     ))
 }
 
@@ -838,7 +848,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let d = make_date::<Value, _, _, _>(2024, 1, 15);
-/// assert_eq!(d.sql(), "MAKE_DATE ($1, $2, $3)");
+/// assert_eq!(d.sql(), "MAKE_DATE($1, $2, $3)");
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn make_date<'a, V, Y, M, D>(
@@ -868,11 +878,11 @@ where
 {
     SQLExpr::new(SQL::func(
         "MAKE_DATE",
-        year.into_sql()
+        year.into_expr_sql()
             .push(Token::COMMA)
-            .append(month.into_sql())
+            .append(month.into_expr_sql())
             .push(Token::COMMA)
-            .append(day.into_sql()),
+            .append(day.into_expr_sql()),
     ))
 }
 
@@ -897,7 +907,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let ts = make_timestamp::<Value, _, _, _, _, _, _>(2024, 1, 15, 10, 30, 0.0);
-/// assert_eq!(ts.sql(), "MAKE_TIMESTAMP ($1, $2, $3, $4, $5, $6)");
+/// assert_eq!(ts.sql(), "MAKE_TIMESTAMP($1, $2, $3, $4, $5, $6)");
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn make_timestamp<'a, V, Y, Mo, D, H, Mi, S>(
@@ -946,17 +956,17 @@ where
 {
     SQLExpr::new(SQL::func(
         "MAKE_TIMESTAMP",
-        year.into_sql()
+        year.into_expr_sql()
             .push(Token::COMMA)
-            .append(month.into_sql())
+            .append(month.into_expr_sql())
             .push(Token::COMMA)
-            .append(day.into_sql())
+            .append(day.into_expr_sql())
             .push(Token::COMMA)
-            .append(hour.into_sql())
+            .append(hour.into_expr_sql())
             .push(Token::COMMA)
-            .append(minute.into_sql())
+            .append(minute.into_expr_sql())
             .push(Token::COMMA)
-            .append(second.into_sql()),
+            .append(second.into_expr_sql()),
     ))
 }
 
@@ -1077,7 +1087,7 @@ where
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// let since = timediff(current_timestamp(), users.created_at);
-/// assert_eq!(since.sql(), r#"TIMEDIFF (CURRENT_TIMESTAMP, "users"."created_at")"#);
+/// assert_eq!(since.sql(), r#"TIMEDIFF(CURRENT_TIMESTAMP, "users"."created_at")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn timediff<'a, V, E1, E2>(
@@ -1102,6 +1112,9 @@ where
 {
     SQLExpr::new(SQL::func(
         "TIMEDIFF",
-        time1.into_sql().push(Token::COMMA).append(time2.into_sql()),
+        time1
+            .into_expr_sql()
+            .push(Token::COMMA)
+            .append(time2.into_expr_sql()),
     ))
 }

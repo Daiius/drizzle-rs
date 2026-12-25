@@ -8,12 +8,13 @@
 use drizzle_core::error::DrizzleError;
 use drizzle_core::expr::{Expr, NonNull, Nullability, Scalar};
 use drizzle_core::json::{Json, JsonColumnOperand, JsonColumnValue};
+use drizzle_core::model::ColumnValue;
 use drizzle_core::types::DataType;
 use drizzle_core::{SQL, SQLParam, ToSQL};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::{SQLiteInsertValue, SQLiteUpdateValue, SQLiteValue, ValueWrapper};
+use super::{SQLiteInsertValue, SQLiteUpdateValue, SQLiteValue};
 use crate::prelude::*;
 use crate::traits::FromSQLiteValue;
 
@@ -79,33 +80,31 @@ impl<'a, T: Serialize> Expr<'a, SQLiteValue<'a>> for Json<T> {
     type Aggregate = Scalar;
 }
 
-impl<'a, T: Serialize> JsonColumnValue<T> for SQLiteInsertValue<'a, SQLiteValue<'a>, T> {
-    fn from_json(value: Json<T>) -> Self {
-        Self::Value(ValueWrapper::<SQLiteValue<'a>, T>::new(json_param(&value)))
-    }
+macro_rules! json_columns {
+    ($($Model:ident)*) => {$(
+        impl<'a, T, Target, TargetNull> JsonColumnValue<T>
+            for $Model<'a, SQLiteValue<'a>, T, Target, TargetNull>
+        where
+            T: Serialize,
+            Target: DataType,
+            TargetNull: Nullability,
+        {
+            fn from_json(value: Json<T>) -> Self {
+                Self::Value(ColumnValue::sql(json_param(&value)))
+            }
+        }
+
+        impl<V, T, Target, TargetNull> JsonColumnOperand for $Model<'_, V, T, Target, TargetNull>
+        where
+            V: SQLParam,
+            Target: DataType,
+            TargetNull: Nullability,
+        {
+        }
+    )*};
 }
 
-impl<'a, T, Target, TargetNull> JsonColumnValue<T>
-    for SQLiteUpdateValue<'a, SQLiteValue<'a>, T, Target, TargetNull>
-where
-    T: Serialize,
-    Target: DataType,
-    TargetNull: Nullability,
-{
-    fn from_json(value: Json<T>) -> Self {
-        Self::Value(ValueWrapper::<SQLiteValue<'a>, T>::new(json_param(&value)))
-    }
-}
-
-impl<V: SQLParam, T> JsonColumnOperand for SQLiteInsertValue<'_, V, T> {}
-
-impl<V, T, Target, TargetNull> JsonColumnOperand for SQLiteUpdateValue<'_, V, T, Target, TargetNull>
-where
-    V: SQLParam,
-    Target: DataType,
-    TargetNull: Nullability,
-{
-}
+json_columns!(SQLiteInsertValue SQLiteUpdateValue);
 
 #[cfg(test)]
 mod tests {
@@ -119,7 +118,7 @@ mod tests {
     #[test]
     fn binds_json_text_through_the_json_function() {
         let sql = Json(Payload { name: "a".into() }).to_sql();
-        assert_eq!(sql.sql(), "json (?)");
+        assert_eq!(sql.sql(), "json(?)");
         let params: Vec<_> = sql.params().collect();
         assert_eq!(params, [&SQLiteValue::Text(r#"{"name":"a"}"#.into())]);
     }

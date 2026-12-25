@@ -22,7 +22,7 @@ struct BoundedCharacterView {
 
 #[test]
 fn explicit_bounded_characters_preserve_physical_types() {
-    let sql = BoundedCharacters::create_table_sql();
+    let sql = BoundedCharacters::ddl_sql();
     assert!(sql.contains("\"varchar_value\" VARCHAR(255) NOT NULL"));
     assert!(sql.contains("\"char_value\" CHAR(8) NOT NULL"));
     assert!(sql.contains("\"aliases\" VARCHAR(64)[] NOT NULL"));
@@ -93,6 +93,64 @@ fn postgres_dialect_types_are_distinct_markers_with_cast_mappings() {
     assert_compatible::<postgres_types::Text, postgres_types::Varchar>();
     // Temporal
     assert_compatible::<postgres_types::Timestamp, postgres_types::Timestamptz>();
+}
+
+#[cfg(all(
+    feature = "rust-decimal",
+    any(feature = "postgres-sync", feature = "tokio-postgres")
+))]
+mod exact_numbers {
+    use drizzle::postgres::prelude::*;
+    use rust_decimal::Decimal;
+
+    #[PostgresTable(name = "exact_numbers")]
+    struct Prices {
+        #[column(primary)]
+        id: i32,
+        any: Decimal,
+        #[column(numeric(6, 2), default = 1.25)]
+        price: Decimal,
+        #[column(numeric(4, -2))]
+        rounded: Option<Decimal>,
+        #[column(numeric(5, 1))]
+        history: Vec<Decimal>,
+    }
+
+    #[derive(PostgresSchema)]
+    struct PricesSchema {
+        prices: Prices,
+    }
+
+    #[test]
+    fn numeric_keeps_its_precision_and_scale() {
+        let sql = Prices::ddl_sql();
+        for column in [
+            "\"any\" NUMERIC NOT NULL",
+            "\"price\" NUMERIC(6,2) DEFAULT 1.25 NOT NULL",
+            "\"rounded\" NUMERIC(4,-2)",
+            "\"history\" NUMERIC(5,1)[] NOT NULL",
+        ] {
+            assert!(sql.contains(column), "{column}: {sql}");
+        }
+    }
+
+    #[drizzle::test]
+    fn exact_numbers_round_trip(db: &mut TestDb<PricesSchema>) {
+        let PricesSchema { prices } = schema;
+        let number = |text: &str| text.parse::<Decimal>().unwrap();
+        db.insert(prices)
+            .value(
+                InsertPrices::new(1, number("1.23456789"), vec![number("0.25"), number("7")])
+                    .with_rounded(number("1234")),
+            )
+            .execute();
+        let row: Option<SelectPrices> = db.select(()).from(prices).get();
+        let row = row.expect("one row");
+        assert_eq!(row.any, number("1.23456789"));
+        assert_eq!(row.price, number("1.25"));
+        assert_eq!(row.rounded, Some(number("1200")));
+        assert_eq!(row.history, [number("0.3"), number("7.0")]);
+    }
 }
 
 #[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]

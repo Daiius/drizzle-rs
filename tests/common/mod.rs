@@ -9,6 +9,7 @@
 pub mod alias;
 #[cfg(feature = "arrayvec")]
 pub mod arrayvec;
+pub mod clauses;
 pub mod comment;
 pub mod condition_list;
 pub mod conditions;
@@ -19,9 +20,11 @@ pub mod errors;
 pub mod expressions;
 pub mod foreign_keys;
 pub mod get_rows;
+pub mod group_by;
 pub mod helpers;
 #[cfg(feature = "serde")]
 pub mod json;
+pub mod names;
 pub mod prepared;
 #[cfg(feature = "query")]
 pub mod query;

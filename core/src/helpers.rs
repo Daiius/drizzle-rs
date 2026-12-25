@@ -1,5 +1,6 @@
 //! Free functions that render single SQL clauses (`SELECT ...`,
-//! `WHERE ...`, `LIMIT ...`, `UNION`, ...).
+//! `WHERE ...`, `LIMIT ...`, `UNION`, ...). The ones for a clause that
+//! continues a statement append it to that statement.
 //!
 //! Dialect builders assemble statements from these. They do no type or
 //! scope checking beyond their bounds; prefer the builders in application
@@ -22,17 +23,21 @@
 //! #     fn from(value: Value) -> Self { Cow::Owned(value) }
 //! # }
 //!
-//! let sql: SQL<'_, Value> = select(SQL::ident("id"))
-//!     .append(from(SQL::ident("users")))
-//!     .append(limit(10));
+//! let sql: SQL<'_, Value> = select(SQL::ident("id"));
+//! let sql = from(sql, SQL::ident("users"));
+//! let sql = limit(sql, 10);
 //! assert_eq!(sql.sql(), r#"SELECT "id" FROM "users" LIMIT 10"#);
 //! ```
 
-use crate::prelude::{Cow, Vec};
+use crate::prelude::Cow;
 use crate::{
-    ColumnRef, PaginationArg, SQL, SQLChunk, SQLSchemaType, SQLTable, ToSQL, Token, expr::Expr,
-    traits::SQLParam, types::BooleanLike,
+    PaginationArg, SQL, SQLChunk, SQLModel, SQLSchemaType, SQLTable, ToSQL, Token,
+    builder::OffsetAllowed,
+    expr::Expr,
+    traits::{SQLParam, columns_in},
+    types::BooleanLike,
 };
+use smallvec::{SmallVec, smallvec};
 
 /// The `LIMIT` MySQL renders before an `OFFSET` that has no limit of its own.
 ///
@@ -105,40 +110,54 @@ pub fn table_columns<'a, Value: SQLParam>(columns: SQL<'a, Value>) -> SQL<'a, Va
     )
 }
 
-/// Renders `RETURNING columns` for `statement`, an INSERT, UPDATE or DELETE
-/// so far, whose first table is its target. Every column (`()`, or the table
-/// itself) is the target's columns by name, in their declared order: the row
-/// is read in that order, and `RETURNING *` gives the table's order in the
-/// database, which differs once a column was added later or the table was
-/// made by an older schema. `RETURNING *` remains when the target's columns
-/// are unknown.
+/// The columns of `RETURNING` for `statement`, an INSERT, UPDATE or DELETE
+/// so far. Every column (`()`, or the table itself) is the target's columns
+/// by name, in their declared order: the row is read in that order, and
+/// `RETURNING *` gives the table's order in the database, which differs once
+/// a column was added later or the table was made by an older schema. The
+/// target is the first table after the `INSERT`, `UPDATE` or `DELETE` outside
+/// any parentheses, so that a table in a `WITH` clause is not taken for it.
+/// `*` remains when the target's columns are unknown.
 #[cfg_attr(
     feature = "schemata",
-    schemata_macro::mutate("core::helpers::returning")
+    schemata_macro::mutate("core::helpers::returning_columns")
 )]
-pub fn returning<'a, Value: SQLParam>(
+fn returning_columns<'a, Value: SQLParam>(
     statement: &SQL<'a, Value>,
     columns: SQL<'a, Value>,
 ) -> SQL<'a, Value> {
-    let every_column = matches!(columns.chunks.as_slice(), [] | [SQLChunk::Table(_)]);
-    let columns = if every_column {
-        let target = statement.chunks.iter().find_map(|chunk| match chunk {
-            SQLChunk::Table(table) => Some(table.column_names),
-            _ => None,
-        });
-        match target {
-            Some(names) if !names.is_empty() => SQL::join(
-                names
-                    .iter()
-                    .map(|name| SQL::empty().push(SQLChunk::Ident(Cow::Borrowed(*name)))),
-                Token::COMMA,
-            ),
-            _ => SQL::from(Token::STAR),
+    if !matches!(columns.chunks.as_slice(), [] | [SQLChunk::Table(_)]) {
+        return columns;
+    }
+    let mut depth = 0usize;
+    let mut verb = None;
+    for (index, chunk) in statement.chunks.iter().enumerate() {
+        match chunk {
+            SQLChunk::Token(Token::LPAREN) => depth += 1,
+            SQLChunk::Token(Token::RPAREN) => depth = depth.saturating_sub(1),
+            SQLChunk::Token(Token::INSERT | Token::UPDATE | Token::DELETE) if depth == 0 => {
+                verb = Some(index);
+            }
+            _ => {}
         }
-    } else {
-        columns
-    };
-    SQL::from(Token::RETURNING).append(columns)
+    }
+    let target = verb.and_then(|verb| {
+        statement.chunks[verb..]
+            .iter()
+            .find_map(|chunk| match chunk {
+                SQLChunk::Table(table) => Some(table.column_names),
+                _ => None,
+            })
+    });
+    match target {
+        Some(names) if !names.is_empty() => SQL::join(
+            names
+                .iter()
+                .map(|name| SQL::empty().push(SQLChunk::Ident(Cow::Borrowed(*name)))),
+            Token::COMMA,
+        ),
+        _ => SQL::from(Token::STAR),
+    }
 }
 
 /// Clauses found outside any parentheses of a query used as a set-operation
@@ -351,228 +370,261 @@ where
     SQL::from_iter([Token::INSERT, Token::INTO]).append(table)
 }
 
-/// Renders the `(columns) VALUES (..), (..)` of a multi-row `INSERT` whose
-/// rows set different columns.
+/// Appends the rows of an INSERT to `statement`, its `INSERT INTO table`.
 ///
-/// The column list holds every column any row sets, in the order the rows
-/// first name them, and a row that leaves one of those columns unset gets
-/// `DEFAULT` in that cell: what omitting the column means for a single-row
-/// insert. `PostgreSQL` and `MySQL` accept `DEFAULT` there; `SQLite` does not.
-///
-/// What follows `INSERT INTO table` to insert no rows, for an empty
-/// `.values(...)`: `("id") SELECT NULL WHERE 1 = 0`, so `execute` returns 0
-/// and `RETURNING` returns no rows. `select` is the dialect's spelling of
-/// that `SELECT`, such as MySQL's `SELECT NULL FROM DUAL WHERE 1 = 0`.
-///
-/// It names the first primary-key column, which is never generated, or the
-/// first column.
-#[doc(hidden)]
+/// Every row lists the columns that any row sets, with the column's default
+/// where it sets none itself. Rows that set no column at all, and an empty
+/// list of rows, take a form of their own in each dialect.
 #[must_use]
-pub fn insert_no_rows<'a, V: SQLParam>(
-    table: &crate::TableRef,
-    select: &'static str,
-) -> SQL<'a, V> {
-    let column = table
-        .columns
+pub fn insert_rows<'a, V, Row>(
+    mut statement: SQL<'a, V>,
+    rows: impl IntoIterator<Item = Row>,
+) -> SQL<'a, V>
+where
+    V: SQLParam + 'a,
+    Row: SQLModel<'a, V>,
+{
+    let rows: SmallVec<[Row; 1]> = rows.into_iter().collect();
+    if rows.is_empty() {
+        return statement.append(insert_no_rows(Row::COLUMNS));
+    }
+    let mut set: SmallVec<[bool; 32]> = smallvec![false; Row::COLUMNS.len()];
+    for row in &rows {
+        row.mark_columns(&mut set);
+    }
+    let width = set.iter().filter(|set| **set).count();
+    if width == 0 {
+        return statement.append(insert_default_rows(rows.len()));
+    }
+
+    // Per row: its values, the commas between them, two parentheses and the
+    // comma after it.
+    let chunks = (rows.len() + 1).saturating_mul(2 * width + 2);
+    statement.chunks.reserve_exact(chunks);
+    statement.push_mut(Token::LPAREN);
+    for (index, column) in columns_in(Row::COLUMNS, &set).enumerate() {
+        if index > 0 {
+            statement.push_mut(Token::COMMA);
+        }
+        statement.push_mut(SQLChunk::ident_static(column.name));
+    }
+    statement.push_mut(Token::RPAREN);
+    statement.push_mut(Token::VALUES);
+    for (index, row) in rows.into_iter().enumerate() {
+        if index > 0 {
+            statement.push_mut(Token::COMMA);
+        }
+        statement.push_mut(Token::LPAREN);
+        row.write_values(&set, &mut statement);
+        statement.push_mut(Token::RPAREN);
+    }
+    statement
+}
+
+/// Inserts no rows, from a SELECT that returns none, so that the statement
+/// still runs: it changes nothing and `RETURNING` returns no rows.
+///
+/// It names the first primary-key column, which is never a generated column,
+/// or else the first column.
+fn insert_no_rows<'a, V: SQLParam>(columns: &[crate::ColumnRef]) -> SQL<'a, V> {
+    let column = columns
         .iter()
         .find(|column| column.flags.contains(crate::ColumnFlags::PRIMARY_KEY))
-        .or_else(|| table.columns.first());
+        .or_else(|| columns.first());
     let Some(column) = column else {
         return SQL::from(Token::VALUES);
     };
-    SQL::columns(core::slice::from_ref(column))
+    SQL::ident(column.name)
         .parens()
-        .append(SQL::raw(select))
+        .append(SQL::raw(match V::DIALECT {
+            crate::Dialect::SQLite => "SELECT NULL WHERE 1 = 0",
+            // `OVERRIDING SYSTEM VALUE` allows naming an identity column
+            // declared `GENERATED ALWAYS`.
+            crate::Dialect::PostgreSQL => "OVERRIDING SYSTEM VALUE SELECT NULL WHERE 1 = 0",
+            crate::Dialect::MySQL => "SELECT NULL FROM DUAL WHERE 1 = 0",
+        }))
 }
 
-/// `rows` pairs each row's `SQLModel::columns()` with its `values()`, which
-/// holds one value per column, joined by commas. Returns `None` when a row's
-/// values do not split into one value per column.
-#[doc(hidden)]
-pub fn insert_values_with_defaults<'a, V: SQLParam>(
-    rows: Vec<(Cow<'static, [ColumnRef]>, SQL<'a, V>)>,
-) -> Option<SQL<'a, V>> {
-    let mut columns: Vec<ColumnRef> = Vec::new();
-    for (row_columns, _) in &rows {
-        for column in row_columns.iter() {
-            if !columns.contains(column) {
-                columns.push(*column);
-            }
+/// Inserts `count` rows that leave every column to its default.
+fn insert_default_rows<'a, V: SQLParam + 'a>(count: usize) -> SQL<'a, V> {
+    let rows = |row: SQL<'a, V>| SQL::join(core::iter::repeat_n(row.parens(), count), Token::COMMA);
+    match V::DIALECT {
+        crate::Dialect::SQLite | crate::Dialect::PostgreSQL if count == 1 => {
+            SQL::from_iter([Token::DEFAULT, Token::VALUES])
         }
-    }
-
-    let mut values = SQL::with_capacity_chunks(rows.len().saturating_mul(columns.len() * 2 + 2));
-    for (index, (row_columns, row_values)) in rows.into_iter().enumerate() {
-        let mut cells = split_top_level_commas(row_values);
-        if cells.len() != row_columns.len() {
-            return None;
-        }
-        if index > 0 {
-            values.push_mut(Token::COMMA);
-        }
-        values.push_mut(Token::LPAREN);
-        for (position, column) in columns.iter().enumerate() {
-            if position > 0 {
-                values.push_mut(Token::COMMA);
-            }
-            match row_columns.iter().position(|set| set == column) {
-                Some(cell) => values.append_mut(core::mem::take(&mut cells[cell])),
-                None => values.push_mut(Token::DEFAULT),
-            }
-        }
-        values.push_mut(Token::RPAREN);
-    }
-
-    Some(
-        SQL::columns(&columns)
+        // `DEFAULT VALUES` inserts one row, and SQLite has no DEFAULT keyword
+        // inside VALUES. A NULL `rowid` takes the next one and leaves every
+        // declared column to its default. (A WITHOUT ROWID table rejects this
+        // with "no column named rowid".)
+        crate::Dialect::SQLite => SQL::raw("rowid")
             .parens()
             .push(Token::VALUES)
-            .append(values),
-    )
+            .append(rows(SQL::from(Token::NULL))),
+        // A query without columns inserts one default row per result row.
+        // This is raw text because a `SELECT` token followed by `FROM` renders
+        // the source's columns.
+        crate::Dialect::PostgreSQL => SQL::raw("SELECT FROM").append(SQL::func(
+            "generate_series",
+            SQL::number(1).push(Token::COMMA).append(SQL::number(count)),
+        )),
+        crate::Dialect::MySQL => SQL::empty()
+            .parens()
+            .push(Token::VALUES)
+            .append(rows(SQL::empty())),
+    }
 }
 
-/// Splits `sql` at the commas outside any parentheses.
-fn split_top_level_commas<'a, V: SQLParam>(sql: SQL<'a, V>) -> Vec<SQL<'a, V>> {
-    let mut parts = Vec::new();
-    let mut current = SQL::empty();
-    let mut depth = 0usize;
-    for chunk in sql.chunks {
-        match chunk {
-            SQLChunk::Token(Token::LPAREN) => depth += 1,
-            SQLChunk::Token(Token::RPAREN) => depth = depth.saturating_sub(1),
-            SQLChunk::Token(Token::COMMA) if depth == 0 => {
-                parts.push(core::mem::take(&mut current));
-                continue;
-            }
-            _ => {}
-        }
-        current.chunks.push(chunk);
+/// Returns the statement `statement` after the WITH clause `with`, which is
+/// empty when the query has none.
+#[doc(hidden)]
+#[must_use]
+pub fn start_statement<'a, V: SQLParam>(with: &SQL<'a, V>, statement: SQL<'a, V>) -> SQL<'a, V> {
+    if with.chunks.is_empty() {
+        statement
+    } else {
+        with.clone().append(statement)
     }
-    if !current.chunks.is_empty() || !parts.is_empty() {
-        parts.push(current);
-    }
-    parts
 }
 
-/// Renders `FROM <source>`.
-pub fn from<'a, T, Value>(query: T) -> SQL<'a, Value>
+/// Adds the definition `cte` to the WITH clause `with`, which is empty when
+/// the query has none.
+#[doc(hidden)]
+#[must_use]
+pub fn with<'a, V: SQLParam>(with: &SQL<'a, V>, cte: SQL<'a, V>) -> SQL<'a, V> {
+    let separator = if with.chunks.is_empty() {
+        Token::WITH
+    } else {
+        Token::COMMA
+    };
+    with.clone().push(separator).append(cte)
+}
+
+/// Appends `FROM <source>`.
+pub fn from<'a, T, Value>(statement: SQL<'a, Value>, query: T) -> SQL<'a, Value>
 where
     T: ToSQL<'a, Value>,
     Value: SQLParam,
 {
-    SQL::from(Token::FROM).append(query.into_sql())
+    statement.push(Token::FROM).append(query.into_sql())
 }
 
-/// Renders `WHERE <condition>`. The condition must be boolean.
+/// Renders a boolean condition.
+///
+/// A `None` condition renders `TRUE`, as a condition list whose elements are
+/// all `None` does.
+pub fn condition<'a, V, E>(condition: E) -> SQL<'a, V>
+where
+    V: SQLParam + 'a,
+    E: Expr<'a, V>,
+    E::SQLType: BooleanLike,
+{
+    condition
+        .into_condition_sql()
+        .unwrap_or_else(|| SQL::raw(crate::expr::EMPTY_CONJUNCTION))
+}
+
+/// Appends `WHERE <condition>`. The condition must be boolean.
 ///
 /// A `None` condition renders `WHERE TRUE`, as a condition list whose
 /// elements are all `None` does.
-pub fn r#where<'a, V, E>(condition: E) -> SQL<'a, V>
+pub fn r#where<'a, V, E>(statement: SQL<'a, V>, condition: E) -> SQL<'a, V>
 where
     V: SQLParam + 'a,
     E: Expr<'a, V>,
     E::SQLType: BooleanLike,
 {
-    let condition = condition
-        .into_condition_sql()
-        .unwrap_or_else(|| SQL::raw(crate::expr::EMPTY_CONJUNCTION));
-    SQL::from(Token::WHERE).append(condition)
+    statement
+        .push(Token::WHERE)
+        .append(self::condition(condition))
 }
 
-/// Renders `GROUP BY <expr>, <expr>, ...`.
-pub fn group_by<'a, V, I, T>(expressions: I) -> SQL<'a, V>
-where
-    V: SQLParam + 'a,
-    I: IntoIterator<Item = T>,
-    T: ToSQL<'a, V>,
-{
-    SQL::from_iter([Token::GROUP, Token::BY]).append(SQL::join(
-        expressions.into_iter().map(ToSQL::into_sql),
-        Token::COMMA,
-    ))
-}
-
-/// Renders `GROUP BY <expr>` from a single item.
-///
-/// Unlike [`group_by`], this takes one value, which may be a column or a
-/// tuple of columns that already renders as a comma-separated list.
-pub fn group_by_expr<'a, V, T>(expr: T) -> SQL<'a, V>
+/// Appends `GROUP BY <expr>`: a column, or a tuple of them.
+pub fn group_by<'a, V, T>(statement: SQL<'a, V>, expr: T) -> SQL<'a, V>
 where
     V: SQLParam + 'a,
     T: ToSQL<'a, V>,
 {
-    SQL::from_iter([Token::GROUP, Token::BY]).append(expr.into_sql())
+    let list = expr.into_sql().without_aliases().by_position_in(&statement);
+    statement.push(Token::GROUP).push(Token::BY).append(list)
 }
 
-/// Renders `HAVING <condition>`. The condition must be boolean.
+/// Appends `HAVING <condition>`. The condition must be boolean.
 ///
 /// A `None` condition renders `HAVING TRUE`, as `r#where` does.
-pub fn having<'a, V, E>(condition: E) -> SQL<'a, V>
+pub fn having<'a, V, E>(statement: SQL<'a, V>, condition: E) -> SQL<'a, V>
 where
     V: SQLParam + 'a,
     E: Expr<'a, V>,
     E::SQLType: BooleanLike,
 {
-    let condition = condition
-        .into_condition_sql()
-        .unwrap_or_else(|| SQL::raw(crate::expr::EMPTY_CONJUNCTION));
-    SQL::from(Token::HAVING).append(condition)
+    statement
+        .push(Token::HAVING)
+        .append(self::condition(condition))
 }
 
-/// Renders `ORDER BY <expressions>`.
-pub fn order_by<'a, T, V>(expressions: T) -> SQL<'a, V>
+/// Appends `ORDER BY <expressions>`.
+pub fn order_by<'a, T, V>(statement: SQL<'a, V>, expressions: T) -> SQL<'a, V>
 where
     T: ToSQL<'a, V>,
     V: SQLParam + 'a,
 {
-    SQL::from_iter([Token::ORDER, Token::BY]).append(expressions.into_sql())
+    let list = expressions
+        .into_sql()
+        .without_aliases()
+        .by_position_in(&statement);
+    statement.push(Token::ORDER).push(Token::BY).append(list)
 }
 
-/// Renders `ORDER BY <expressions>` for a compound query (`UNION`,
-/// `INTERSECT`, `EXCEPT`).
+/// Appends `LIMIT <value>` (see [`PaginationArg`]).
+#[must_use]
+pub fn limit<'a, V, P>(statement: SQL<'a, V>, value: P) -> SQL<'a, V>
+where
+    V: SQLParam + 'a,
+    P: PaginationArg<'a, V>,
+{
+    statement
+        .push(Token::LIMIT)
+        .append(value.into_pagination_sql())
+}
+
+/// Appends `OFFSET <value>` (see [`PaginationArg`]) for a query in builder
+/// state `State`.
 ///
-/// A compound result has no table scope, so PostgreSQL and turso reject
-/// `ORDER BY "table"."column"` there; only output column names are allowed.
-/// Column references are therefore written as bare names.
-pub fn set_order_by<'a, T, V>(expressions: T) -> SQL<'a, V>
-where
-    T: ToSQL<'a, V>,
-    V: SQLParam + 'a,
-{
-    SQL::from_iter([Token::ORDER, Token::BY]).append(unqualified_columns(expressions.into_sql()))
-}
-
-/// Replaces every column reference in `sql` with its bare column name.
-pub fn unqualified_columns<'a, V>(mut sql: SQL<'a, V>) -> SQL<'a, V>
+/// SQLite and MySQL only take OFFSET as part of a LIMIT clause. When the query
+/// has none, they get one that no result reaches.
+#[must_use]
+pub fn offset<'a, V, State, P>(mut statement: SQL<'a, V>, value: P) -> SQL<'a, V>
 where
     V: SQLParam + 'a,
+    State: OffsetAllowed,
+    P: PaginationArg<'a, V>,
 {
-    for chunk in &mut sql.chunks {
-        if let SQLChunk::Column(column) = chunk {
-            *chunk = SQLChunk::ident_static(column.name);
-        }
+    let unlimited = match V::DIALECT {
+        _ if State::AFTER_LIMIT => None,
+        crate::Dialect::PostgreSQL => None,
+        // A negative limit means no limit.
+        crate::Dialect::SQLite => Some("-1"),
+        crate::Dialect::MySQL => Some(MYSQL_UNBOUNDED_LIMIT),
+    };
+    if let Some(unlimited) = unlimited {
+        statement.push_mut(Token::LIMIT);
+        statement.push_mut(SQLChunk::raw_static(unlimited));
     }
-    sql
+    statement
+        .push(Token::OFFSET)
+        .append(value.into_pagination_sql())
 }
 
-/// Renders `LIMIT <value>` (see [`PaginationArg`]).
+/// Appends `RETURNING <columns>`. `()` and the target table itself are the
+/// target's columns by name (see [`returning_columns`]).
 #[must_use]
-pub fn limit<'a, V, P>(value: P) -> SQL<'a, V>
+pub fn returning<'a, V, T>(statement: SQL<'a, V>, columns: T) -> SQL<'a, V>
 where
-    V: SQLParam + 'a,
-    P: PaginationArg<'a, V>,
+    V: SQLParam,
+    T: ToSQL<'a, V>,
 {
-    SQL::from(Token::LIMIT).append(value.into_pagination_sql())
-}
-
-/// Renders `OFFSET <value>` (see [`PaginationArg`]).
-#[must_use]
-pub fn offset<'a, V, P>(value: P) -> SQL<'a, V>
-where
-    V: SQLParam + 'a,
-    P: PaginationArg<'a, V>,
-{
-    SQL::from(Token::OFFSET).append(value.into_pagination_sql())
+    let columns = returning_columns(&statement, columns.into_sql());
+    statement.push(Token::RETURNING).append(columns)
 }
 
 /// Renders `UPDATE <table>`.
@@ -585,14 +637,17 @@ where
     SQL::from(Token::UPDATE).append(table)
 }
 
-/// Renders `SET <assignments>` from a table's update model.
-pub fn set<'a, Table, Type, Value>(assignments: &Table::Update) -> SQL<'a, Value>
+/// Appends `SET <assignments>` from a table's update model.
+pub fn set<'a, Table, Type, Value>(
+    statement: SQL<'a, Value>,
+    assignments: Table::Update,
+) -> SQL<'a, Value>
 where
     Value: SQLParam + 'a,
     Table: SQLTable<'a, Type, Value>,
     Type: SQLSchemaType,
 {
-    SQL::from(Token::SET).append(assignments.to_sql())
+    statement.push(Token::SET).append(assignments.into_sql())
 }
 
 /// Renders `DELETE FROM <table>`.

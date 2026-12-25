@@ -50,15 +50,9 @@ pub struct Picked {
     pub key: i64,
 }
 
-pub struct ItTag;
-impl drizzle::core::Tag for ItTag {
-    const NAME: &'static str = "it";
-}
+tag!(pub ItTag, "it");
 
-pub struct DTag;
-impl drizzle::core::Tag for DTag {
-    const NAME: &'static str = "d";
-}
+tag!(pub DTag, "d");
 
 #[derive(Deserialize, Clone)]
 struct Row {
@@ -350,21 +344,21 @@ fn select(db: &Drizzle<Schema>, items: Items, tags: Tags, shape: &str, target: &
         ("distinctOn", "unit") => all!(
             db.select_distinct_on(items.n, ())
                 .from(items)
-                .order_by([asc(items.n), asc(items.id)]),
+                .order_by((asc(items.n), asc(items.id))),
             SelectItems,
             item
         ),
         ("distinctOn", "table") => all!(
             db.select_distinct_on(items.n, items)
                 .from(items)
-                .order_by([asc(items.n), asc(items.id)]),
+                .order_by((asc(items.n), asc(items.id))),
             SelectItems,
             item
         ),
         ("distinctOn", "partial") => all!(
             db.select_distinct_on(items.n, (items.n, items.m, items.a))
                 .from(items)
-                .order_by([asc(items.n), asc(items.id)]),
+                .order_by((asc(items.n), asc(items.id))),
             (i64, Option<String>, String),
             partial
         ),

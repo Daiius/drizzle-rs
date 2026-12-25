@@ -8,20 +8,23 @@
 //! lives in the root package (`tests/parser_parity.rs`).
 
 use drizzle_migrations::mysql::MySQLEntity;
-use drizzle_migrations::parser::SchemaParser;
+use drizzle_migrations::parser::{ParseResult, SchemaParser};
 use drizzle_migrations::postgres::ddl::PostgresEntity;
 use drizzle_migrations::schema::Snapshot;
 use drizzle_migrations::sqlite::SqliteEntity;
 use drizzle_types::Dialect;
 
 fn sqlite_entities(code: &str) -> Vec<SqliteEntity> {
-    let result = SchemaParser::parse(code);
+    entities_of(&SchemaParser::parse(code))
+}
+
+fn entities_of(result: &ParseResult) -> Vec<SqliteEntity> {
     assert!(
         result.errors.is_empty(),
         "parse errors: {:?}",
         result.errors
     );
-    match Snapshot::from_parse_result(&result, Dialect::SQLite, None) {
+    match Snapshot::from_parse_result(result, Dialect::SQLite) {
         Snapshot::Sqlite(s) => s.ddl,
         Snapshot::Postgres(_) | Snapshot::MySQL(_) => panic!("expected SQLite snapshot"),
     }
@@ -34,7 +37,7 @@ fn postgres_entities(code: &str) -> Vec<PostgresEntity> {
         "parse errors: {:?}",
         result.errors
     );
-    match Snapshot::from_parse_result(&result, Dialect::PostgreSQL, None) {
+    match Snapshot::from_parse_result(&result, Dialect::PostgreSQL) {
         Snapshot::Postgres(s) => s.ddl,
         Snapshot::Sqlite(_) | Snapshot::MySQL(_) => panic!("expected Postgres snapshot"),
     }
@@ -78,7 +81,7 @@ pub struct Tricky {{
             ["id", "payload", "trailing"]
         );
 
-        let snapshot = Snapshot::from_parse_result(&result, dialect, None);
+        let snapshot = Snapshot::from_parse_result(&result, dialect);
         assert_eq!(snapshot.dialect(), dialect);
         assert!(!snapshot.is_empty());
     }
@@ -129,36 +132,26 @@ pub struct AppSchema {{
         );
 
         let children = result.table("Children", dialect).expect("children table");
-        assert_eq!(children.spec.explicit_name.as_deref(), Some("children"));
+        assert_eq!(children.spec.name, "children");
         let sequence = children
             .fields
             .iter()
             .find(|field| field.name == "sequence")
             .expect("sequence field");
         assert!(sequence.spec.unique);
-        assert_eq!(
-            sequence.spec.default,
-            Some(drizzle_migrations::parser::ParsedDefault::Int(
-                "7".to_string()
-            ))
-        );
+        assert_eq!(sequence.spec.default.as_deref(), Some("7"));
         let parent_id = children
             .fields
             .iter()
             .find(|field| field.name == "parent_id")
             .expect("parent_id field");
-        assert_eq!(
-            parent_id
-                .spec
-                .references
-                .as_ref()
-                .map(|reference| (reference.table.as_str(), reference.column.as_str())),
-            Some(("Parents", "id"))
-        );
-        assert_eq!(parent_id.spec.on_delete.as_deref(), Some("CASCADE"));
-        assert_eq!(parent_id.spec.on_update.as_deref(), Some("NO ACTION"));
+        let key = parent_id.spec.references.as_ref().expect("foreign key");
+        assert_eq!(key.target, "Parents");
+        assert_eq!(key.target_columns, ["id"]);
+        assert_eq!(key.on_delete, Some("CASCADE"));
+        assert_eq!(key.on_update, Some("NO ACTION"));
 
-        let snapshot = Snapshot::from_parse_result(&result, dialect, None);
+        let snapshot = Snapshot::from_parse_result(&result, dialect);
         let table_names: Vec<&str> = match &snapshot {
             Snapshot::Sqlite(snapshot) => snapshot
                 .ddl
@@ -637,11 +630,7 @@ pub struct UserAccounts {
 }
 "#;
     let result = SchemaParser::parse(code);
-    let snapshot = Snapshot::from_parse_result(
-        &result,
-        Dialect::SQLite,
-        Some(drizzle_types::Casing::CamelCase),
-    );
+    let snapshot = Snapshot::from_parse_result(&result, Dialect::SQLite);
     let Snapshot::Sqlite(snap) = snapshot else {
         panic!("expected sqlite snapshot")
     };
@@ -730,15 +719,14 @@ pub struct Schema {
     assert_eq!(indexes, vec!["idx_users_email"]);
 }
 
-/// Multi-file concatenation (the build.rs / CLI input shape) resolves
-/// cross-file FKs through the name maps.
+/// A foreign key can name a table of another file, as the CLI and `build.rs`
+/// read them.
 #[test]
-fn multi_file_concatenation() {
+fn foreign_keys_cross_files() {
     let users = "//! users schema\n#[SQLiteTable(name = \"users_tbl\")]\npub struct Users {\n    #[column(primary)]\n    pub id: i64,\n}\n";
     let posts = "//! posts schema\n#[SQLiteTable]\npub struct Posts {\n    #[column(primary)]\n    pub id: i64,\n    #[column(references = Users::id)]\n    pub author_id: i64,\n}\n";
-    let combined = format!("{users}\n{posts}");
-
-    let entities = sqlite_entities(&combined);
+    let files = [("src/users.rs", users), ("src/posts.rs", posts)];
+    let entities = entities_of(&SchemaParser::parse_files(files));
     let fk = entities
         .iter()
         .find_map(|e| match e {
@@ -786,7 +774,7 @@ pub struct Numbers {{
             "{dialect:?} parse errors: {:?}",
             result.errors
         );
-        let snapshot = Snapshot::from_parse_result(&result, dialect, None);
+        let snapshot = Snapshot::from_parse_result(&result, dialect);
         let sql = drizzle_migrations::diff(&Snapshot::empty(dialect), &snapshot)
             .expect("diff")
             .statements
@@ -810,7 +798,7 @@ fn mysql_entities(code: &str) -> Vec<MySQLEntity> {
         "parse errors: {:?}",
         result.errors
     );
-    match Snapshot::from_parse_result(&result, Dialect::MySQL, None) {
+    match Snapshot::from_parse_result(&result, Dialect::MySQL) {
         Snapshot::MySQL(s) => s.ddl,
         Snapshot::Sqlite(_) | Snapshot::Postgres(_) => panic!("expected MySQL snapshot"),
     }

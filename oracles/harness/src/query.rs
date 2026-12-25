@@ -55,15 +55,9 @@ pub struct Picked {
     pub key: i64,
 }
 
-pub struct ItTag;
-impl drizzle::core::Tag for ItTag {
-    const NAME: &'static str = "it";
-}
+tag!(pub ItTag, "it");
 
-pub struct DTag;
-impl drizzle::core::Tag for DTag {
-    const NAME: &'static str = "d";
-}
+tag!(pub DTag, "d");
 
 #[derive(Deserialize, Clone)]
 struct Row {

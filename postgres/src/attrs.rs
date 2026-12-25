@@ -7,44 +7,7 @@
 //!
 //! # Examples
 //! ```rust
-//! # extern crate self as drizzle;
-//! # mod _drizzle {
-//! #     pub mod core { pub use drizzle_core::*; }
-//! #     pub mod error { pub use drizzle_core::error::*; }
-//! #     pub mod types { pub use drizzle_types::*; }
-//! #     pub mod migrations { pub use drizzle_migrations::*; }
-//! #     pub use drizzle_types::Dialect;
-//! #     pub use drizzle_types as ddl;
-//! #     pub mod postgres {
-//! #         pub mod values { pub use drizzle_postgres::values::*; }
-//! #         pub mod traits { pub use drizzle_postgres::traits::*; }
-//! #         pub mod common { pub use drizzle_postgres::common::*; }
-//! #         pub mod attrs { pub use drizzle_postgres::attrs::*; }
-//! #         pub mod builder { pub use drizzle_postgres::builder::*; }
-//! #         pub mod helpers { pub use drizzle_postgres::helpers::*; }
-//! #         pub mod expr { pub use drizzle_postgres::expr::*; }
-//! #         pub mod types { pub use drizzle_postgres::types::*; }
-//! #         #[cfg(feature = "aws-data-api")]
-//! #         pub mod aws_data_api { pub use drizzle_postgres::aws_data_api::*; }
-//! #         pub struct Row;
-//! #         impl Row {
-//! #             pub fn get<'a, I, T>(&'a self, _: I) -> T { unimplemented!() }
-//! #             pub fn try_get<'a, I, T>(&'a self, _: I) -> Result<T, Box<dyn std::error::Error + Sync + Send>> { unimplemented!() }
-//! #             pub fn len(&self) -> usize { unimplemented!() }
-//! #         }
-//! #         pub mod prelude {
-//! #             pub use drizzle_macros::{PostgresTable, PostgresSchema, PostgresIndex};
-//! #             pub use drizzle_postgres::attrs::*;
-//! #             pub use drizzle_postgres::common::PostgresSchemaType;
-//! #             pub use drizzle_postgres::traits::{PostgresColumn, PostgresTable};
-//! #             pub use drizzle_postgres::values::{PostgresInsertValue, PostgresUpdateValue, PostgresValue};
-//! #             pub use drizzle_core::*;
-//! #         }
-//! #     }
-//! # }
-//! # pub use _drizzle::*;
-//! # pub use const_format;
-//! fn main() {
+#![doc = include_str!("doctest_crate.txt")]
 //! use drizzle::postgres::prelude::*;
 //!
 //! #[PostgresTable(
@@ -62,7 +25,6 @@
 //!     tenant_id: i32,
 //!     score: i32,
 //!     metadata: String,
-//! }
 //! }
 //! ```
 
@@ -413,6 +375,19 @@ pub const RELATION: ColumnMarker = ColumnMarker;
 /// Requires a `REFERENCES` attribute on the same column.
 pub const MANY_TO_MANY: ColumnMarker = ColumnMarker;
 
+/// Names the foreign key constraint of a column.
+///
+/// # Examples
+/// ```rust
+/// # let _ = r####"
+/// #[column(references = User::id, fk_name = "post_author")]
+/// user_id: i32,
+/// # "####;
+/// ```
+///
+/// Requires a `references` attribute on the same column.
+pub const FK_NAME: ColumnMarker = ColumnMarker;
+
 /// Specifies the ON DELETE action for foreign key references.
 ///
 /// # Examples
@@ -707,6 +682,17 @@ pub const WITH_NO_DATA: ViewMarker = ViewMarker;
 /// ```
 pub const USING: ViewMarker = ViewMarker;
 
+/// Defines a view by a query that the macro checks and renders to SQL.
+///
+/// # Examples
+/// ```rust
+/// # let _ = r####"
+/// #[PostgresView(query(select(User::id, User::name), from(User)))]
+/// struct UserName { ... }
+/// # "####;
+/// ```
+pub const QUERY: ViewMarker = ViewMarker;
+
 /// Marks the view as existing (skip creation).
 ///
 /// # Examples
@@ -751,40 +737,7 @@ pub const FOREIGN_KEY: TableMarker = TableMarker;
 ///
 /// # Examples
 /// ```rust
-/// # mod drizzle {
-/// #     pub mod core { pub use drizzle_core::*; }
-/// #     pub mod error { pub use drizzle_core::error::*; }
-/// #     pub mod types { pub use drizzle_types::*; }
-/// #     pub mod migrations { pub use drizzle_migrations::*; }
-/// #     pub use drizzle_types::Dialect;
-/// #     pub use drizzle_types as ddl;
-/// #     pub mod postgres {
-/// #         pub mod values { pub use drizzle_postgres::values::*; }
-/// #         pub mod traits { pub use drizzle_postgres::traits::*; }
-/// #         pub mod common { pub use drizzle_postgres::common::*; }
-/// #         pub mod attrs { pub use drizzle_postgres::attrs::*; }
-/// #         pub mod builder { pub use drizzle_postgres::builder::*; }
-/// #         pub mod helpers { pub use drizzle_postgres::helpers::*; }
-/// #         pub mod expr { pub use drizzle_postgres::expr::*; }
-/// #         pub mod types { pub use drizzle_postgres::types::*; }
-/// #         #[cfg(feature = "aws-data-api")]
-/// #         pub mod aws_data_api { pub use drizzle_postgres::aws_data_api::*; }
-/// #         pub struct Row;
-/// #         impl Row {
-/// #             pub fn get<'a, I, T>(&'a self, _: I) -> T { unimplemented!() }
-/// #             pub fn try_get<'a, I, T>(&'a self, _: I) -> Result<T, Box<dyn std::error::Error + Sync + Send>> { unimplemented!() }
-/// #             pub fn len(&self) -> usize { unimplemented!() }
-/// #         }
-/// #         pub mod prelude {
-/// #             pub use drizzle_macros::{PostgresTable, PostgresSchema, PostgresIndex};
-/// #             pub use drizzle_postgres::attrs::*;
-/// #             pub use drizzle_postgres::common::PostgresSchemaType;
-/// #             pub use drizzle_postgres::traits::{PostgresColumn, PostgresTable};
-/// #             pub use drizzle_postgres::values::{PostgresInsertValue, PostgresUpdateValue, PostgresValue};
-/// #             pub use drizzle_core::*;
-/// #         }
-/// #     }
-/// # }
+#[doc = include_str!("doctest_crate.txt")]
 /// use drizzle::postgres::prelude::*;
 ///
 /// #[PostgresTable(UNLOGGED)]
@@ -804,40 +757,7 @@ pub const UNLOGGED: TableMarker = TableMarker;
 ///
 /// # Examples
 /// ```rust
-/// # mod drizzle {
-/// #     pub mod core { pub use drizzle_core::*; }
-/// #     pub mod error { pub use drizzle_core::error::*; }
-/// #     pub mod types { pub use drizzle_types::*; }
-/// #     pub mod migrations { pub use drizzle_migrations::*; }
-/// #     pub use drizzle_types::Dialect;
-/// #     pub use drizzle_types as ddl;
-/// #     pub mod postgres {
-/// #         pub mod values { pub use drizzle_postgres::values::*; }
-/// #         pub mod traits { pub use drizzle_postgres::traits::*; }
-/// #         pub mod common { pub use drizzle_postgres::common::*; }
-/// #         pub mod attrs { pub use drizzle_postgres::attrs::*; }
-/// #         pub mod builder { pub use drizzle_postgres::builder::*; }
-/// #         pub mod helpers { pub use drizzle_postgres::helpers::*; }
-/// #         pub mod expr { pub use drizzle_postgres::expr::*; }
-/// #         pub mod types { pub use drizzle_postgres::types::*; }
-/// #         #[cfg(feature = "aws-data-api")]
-/// #         pub mod aws_data_api { pub use drizzle_postgres::aws_data_api::*; }
-/// #         pub struct Row;
-/// #         impl Row {
-/// #             pub fn get<'a, I, T>(&'a self, _: I) -> T { unimplemented!() }
-/// #             pub fn try_get<'a, I, T>(&'a self, _: I) -> Result<T, Box<dyn std::error::Error + Sync + Send>> { unimplemented!() }
-/// #             pub fn len(&self) -> usize { unimplemented!() }
-/// #         }
-/// #         pub mod prelude {
-/// #             pub use drizzle_macros::{PostgresTable, PostgresSchema, PostgresIndex};
-/// #             pub use drizzle_postgres::attrs::*;
-/// #             pub use drizzle_postgres::common::PostgresSchemaType;
-/// #             pub use drizzle_postgres::traits::{PostgresColumn, PostgresTable};
-/// #             pub use drizzle_postgres::values::{PostgresInsertValue, PostgresUpdateValue, PostgresValue};
-/// #             pub use drizzle_core::*;
-/// #         }
-/// #     }
-/// # }
+#[doc = include_str!("doctest_crate.txt")]
 /// use drizzle::postgres::prelude::*;
 ///
 /// #[PostgresTable(TEMPORARY)]
@@ -856,40 +776,7 @@ pub const TEMPORARY: TableMarker = TableMarker;
 ///
 /// # Examples
 /// ```rust
-/// # mod drizzle {
-/// #     pub mod core { pub use drizzle_core::*; }
-/// #     pub mod error { pub use drizzle_core::error::*; }
-/// #     pub mod types { pub use drizzle_types::*; }
-/// #     pub mod migrations { pub use drizzle_migrations::*; }
-/// #     pub use drizzle_types::Dialect;
-/// #     pub use drizzle_types as ddl;
-/// #     pub mod postgres {
-/// #         pub mod values { pub use drizzle_postgres::values::*; }
-/// #         pub mod traits { pub use drizzle_postgres::traits::*; }
-/// #         pub mod common { pub use drizzle_postgres::common::*; }
-/// #         pub mod attrs { pub use drizzle_postgres::attrs::*; }
-/// #         pub mod builder { pub use drizzle_postgres::builder::*; }
-/// #         pub mod helpers { pub use drizzle_postgres::helpers::*; }
-/// #         pub mod expr { pub use drizzle_postgres::expr::*; }
-/// #         pub mod types { pub use drizzle_postgres::types::*; }
-/// #         #[cfg(feature = "aws-data-api")]
-/// #         pub mod aws_data_api { pub use drizzle_postgres::aws_data_api::*; }
-/// #         pub struct Row;
-/// #         impl Row {
-/// #             pub fn get<'a, I, T>(&'a self, _: I) -> T { unimplemented!() }
-/// #             pub fn try_get<'a, I, T>(&'a self, _: I) -> Result<T, Box<dyn std::error::Error + Sync + Send>> { unimplemented!() }
-/// #             pub fn len(&self) -> usize { unimplemented!() }
-/// #         }
-/// #         pub mod prelude {
-/// #             pub use drizzle_macros::{PostgresTable, PostgresSchema, PostgresIndex};
-/// #             pub use drizzle_postgres::attrs::*;
-/// #             pub use drizzle_postgres::common::PostgresSchemaType;
-/// #             pub use drizzle_postgres::traits::{PostgresColumn, PostgresTable};
-/// #             pub use drizzle_postgres::values::{PostgresInsertValue, PostgresUpdateValue, PostgresValue};
-/// #             pub use drizzle_core::*;
-/// #         }
-/// #     }
-/// # }
+#[doc = include_str!("doctest_crate.txt")]
 /// use drizzle::postgres::prelude::*;
 ///
 /// #[PostgresTable(INHERITS = "base_table")]
@@ -905,40 +792,7 @@ pub const INHERITS: TableMarker = TableMarker;
 ///
 /// # Examples
 /// ```rust
-/// # mod drizzle {
-/// #     pub mod core { pub use drizzle_core::*; }
-/// #     pub mod error { pub use drizzle_core::error::*; }
-/// #     pub mod types { pub use drizzle_types::*; }
-/// #     pub mod migrations { pub use drizzle_migrations::*; }
-/// #     pub use drizzle_types::Dialect;
-/// #     pub use drizzle_types as ddl;
-/// #     pub mod postgres {
-/// #         pub mod values { pub use drizzle_postgres::values::*; }
-/// #         pub mod traits { pub use drizzle_postgres::traits::*; }
-/// #         pub mod common { pub use drizzle_postgres::common::*; }
-/// #         pub mod attrs { pub use drizzle_postgres::attrs::*; }
-/// #         pub mod builder { pub use drizzle_postgres::builder::*; }
-/// #         pub mod helpers { pub use drizzle_postgres::helpers::*; }
-/// #         pub mod expr { pub use drizzle_postgres::expr::*; }
-/// #         pub mod types { pub use drizzle_postgres::types::*; }
-/// #         #[cfg(feature = "aws-data-api")]
-/// #         pub mod aws_data_api { pub use drizzle_postgres::aws_data_api::*; }
-/// #         pub struct Row;
-/// #         impl Row {
-/// #             pub fn get<'a, I, T>(&'a self, _: I) -> T { unimplemented!() }
-/// #             pub fn try_get<'a, I, T>(&'a self, _: I) -> Result<T, Box<dyn std::error::Error + Sync + Send>> { unimplemented!() }
-/// #             pub fn len(&self) -> usize { unimplemented!() }
-/// #         }
-/// #         pub mod prelude {
-/// #             pub use drizzle_macros::{PostgresTable, PostgresSchema, PostgresIndex};
-/// #             pub use drizzle_postgres::attrs::*;
-/// #             pub use drizzle_postgres::common::PostgresSchemaType;
-/// #             pub use drizzle_postgres::traits::{PostgresColumn, PostgresTable};
-/// #             pub use drizzle_postgres::values::{PostgresInsertValue, PostgresUpdateValue, PostgresValue};
-/// #             pub use drizzle_core::*;
-/// #         }
-/// #     }
-/// # }
+#[doc = include_str!("doctest_crate.txt")]
 /// use drizzle::postgres::prelude::*;
 ///
 /// #[PostgresTable(TABLESPACE = "fast_storage")]
@@ -1093,8 +947,8 @@ pub const WITH_CHECK: PolicyMarker = PolicyMarker;
 /// Marker struct for `PostgreSQL` column type names.
 ///
 /// `#[PostgresTable]` infers each column's SQL type from its Rust field type.
-/// Of these names, only `VARCHAR(n)`, `CHAR(n)`, and the precision forms
-/// `TIMESTAMP(p)`, `TIMESTAMPTZ(p)` and `TIME(p)` can be written in
+/// Of these names, only `VARCHAR(n)`, `CHAR(n)`, `NUMERIC(p, s)`, and the
+/// precision forms `TIMESTAMP(p)`, `TIMESTAMPTZ(p)` and `TIME(p)` can be written in
 /// `#[column(...)]`; the rest document the types the macro can produce.
 #[derive(Debug, Clone, Copy)]
 pub struct TypeMarker;
@@ -1196,7 +1050,9 @@ pub const DOUBLE: TypeMarker = TypeMarker;
 
 /// The NUMERIC column type (arbitrary precision).
 ///
-/// NUMERIC stores exact numbers with arbitrary precision.
+/// NUMERIC stores exact numbers with arbitrary precision, in a field of type
+/// `rust_decimal::Decimal`. Use `#[column(NUMERIC(10, 2))]` for a column that
+/// holds at most 10 digits, 2 of them after the point.
 ///
 /// See: <https://www.postgresql.org/docs/current/datatype-numeric.html#DATATYPE-NUMERIC-DECIMAL>
 pub const NUMERIC: TypeMarker = TypeMarker;

@@ -4,7 +4,7 @@
 //! or several under `[databases.<name>]`. Field names follow drizzle-kit, so
 //! a drizzle-kit config translates directly.
 
-pub use drizzle_types::{Casing, ConfigValue, ConfigValueError};
+pub use drizzle_types::{ConfigValue, ConfigValueError};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -749,7 +749,7 @@ impl PostgresSslMode {
 
 /// Connection settings for the PostgreSQL drivers, built by
 /// [`PostgresCreds::connection_config`].
-#[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
+#[cfg(feature = "tokio-postgres")]
 pub struct PostgresConnectionConfig {
     /// Connection settings for `tokio-postgres` / `postgres`.
     pub config: tokio_postgres::Config,
@@ -757,7 +757,7 @@ pub struct PostgresConnectionConfig {
     pub ssl: PostgresSslMode,
 }
 
-#[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
+#[cfg(feature = "tokio-postgres")]
 impl PostgresCreds {
     /// Builds driver connection settings from these credentials.
     ///
@@ -1025,11 +1025,6 @@ pub struct DatabaseConfig {
     /// Entities filter (roles, etc.)
     #[serde(default)]
     pub entities: Option<EntitiesFilter>,
-
-    /// Casing preference for generated names. Currently ignored when
-    /// building snapshots: table macros always snake_case inferred names.
-    #[serde(default)]
-    pub casing: Option<Casing>,
 
     /// Introspection configuration
     #[serde(default)]
@@ -1433,13 +1428,6 @@ impl DatabaseConfig {
             return Err(Error::NoSchemaFiles(self.schema_display()));
         }
         Ok(files)
-    }
-
-    /// Returns `casing`, or `camelCase` when unset.
-    #[inline]
-    #[must_use]
-    pub fn effective_casing(&self) -> Casing {
-        self.casing.unwrap_or_default()
     }
 
     /// Returns `introspect.casing`, or `camel` when unset.
@@ -2096,7 +2084,7 @@ mod tests {
         assert!(url_error.to_string().contains("must start with mysql://"));
     }
 
-    #[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
+    #[cfg(feature = "tokio-postgres")]
     #[test]
     fn postgres_host_credentials_are_structured_without_url_encoding() {
         let credentials = PostgresCreds::Host {
@@ -2180,35 +2168,6 @@ mod tests {
         )
         .unwrap();
         assert!(cfg.is_single_database());
-    }
-
-    #[test]
-    fn casing_options() {
-        let cfg = Config::load_from_str(
-            r#"
-            dialect = "postgresql"
-            casing = "snake_case"
-            [dbCredentials]
-            url = "postgres://localhost/db"
-        "#,
-            Path::new("test.toml"),
-        )
-        .unwrap();
-        let db = cfg.default_database().unwrap();
-        assert_eq!(db.effective_casing(), Casing::SnakeCase);
-
-        // Test default (camelCase)
-        let cfg2 = Config::load_from_str(
-            r#"
-            dialect = "postgresql"
-            [dbCredentials]
-            url = "postgres://localhost/db"
-        "#,
-            Path::new("test.toml"),
-        )
-        .unwrap();
-        let db2 = cfg2.default_database().unwrap();
-        assert_eq!(db2.effective_casing(), Casing::CamelCase);
     }
 
     #[test]

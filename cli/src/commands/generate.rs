@@ -4,7 +4,7 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 use crate::commands::overrides;
-use crate::config::{Casing, Config, Dialect, Driver, MigrationPrefix};
+use crate::config::{Config, Dialect, Driver, MigrationPrefix};
 use crate::error::CliError;
 use crate::output;
 use drizzle_migrations::schema::Snapshot;
@@ -18,10 +18,6 @@ pub struct GenerateOptions {
     /// Create a custom (empty) migration file for manual SQL
     #[arg(long)]
     pub custom: bool,
-
-    /// Casing for generated identifiers (`camelCase` or `snake_case`)
-    #[arg(long)]
-    pub casing: Option<Casing>,
 
     /// Override dialect from config
     #[arg(long)]
@@ -95,7 +91,6 @@ pub fn run(config: &Config, db_name: Option<&str>, opts: GenerateOptions) -> Res
     let db = config.database(db_name)?;
 
     // CLI flag overrides config
-    let effective_casing = opts.casing.or(db.casing);
     let effective_dialect = overrides::resolve_dialect(db, opts.dialect);
     let effective_driver = overrides::resolve_driver(db, effective_dialect, opts.driver)?;
     let effective_breakpoints = opts.breakpoints.unwrap_or(db.breakpoints);
@@ -141,7 +136,7 @@ pub fn run(config: &Config, db_name: Option<&str>, opts: GenerateOptions) -> Res
     }
 
     // Parse schema files
-    let parse_result = parse_schema_files(db, opts.schema.as_deref())?;
+    let parse_result = crate::snapshot::parse_schema_files(db, opts.schema.as_deref())?;
 
     if parse_result.tables.is_empty() && parse_result.indexes.is_empty() {
         println!(
@@ -162,7 +157,7 @@ pub fn run(config: &Config, db_name: Option<&str>, opts: GenerateOptions) -> Res
     let dialect = effective_dialect.to_base();
 
     // Build current snapshot from parsed schema (use config dialect, not parser-detected)
-    let current_snapshot = Snapshot::from_parse_result(&parse_result, dialect, effective_casing);
+    let current_snapshot = Snapshot::from_parse_result(&parse_result, dialect);
 
     // `--fix-conflicts`: set the conflicting migrations aside, and delete
     // them once the new migration is written. An aborted prompt or a failed
@@ -263,40 +258,6 @@ pub fn run(config: &Config, db_name: Option<&str>, opts: GenerateOptions) -> Res
     println!("   {}", migration_dir.display());
 
     Ok(())
-}
-
-/// Resolve and parse schema files.
-fn parse_schema_files(
-    db: &crate::config::DatabaseConfig,
-    schema_override: Option<&[String]>,
-) -> Result<drizzle_migrations::parser::ParseResult, CliError> {
-    use drizzle_migrations::parser::SchemaParser;
-
-    let schema_files = overrides::resolve_schema_files(db, schema_override)?;
-    if schema_files.is_empty() {
-        return Err(CliError::NoSchemaFiles(overrides::resolve_schema_display(
-            db,
-            schema_override,
-        )));
-    }
-
-    println!(
-        "  {} {} schema file(s)",
-        output::label("Parsing"),
-        schema_files.len()
-    );
-
-    let mut combined_code = String::new();
-    for path in &schema_files {
-        let code = std::fs::read_to_string(path)
-            .map_err(|e| CliError::IoError(format!("Failed to read {}: {}", path.display(), e)))?;
-        combined_code.push_str(&code);
-        combined_code.push('\n');
-    }
-
-    let parse_result = SchemaParser::parse(&combined_code);
-    crate::snapshot::surface_parse_diagnostics(&parse_result)?;
-    Ok(parse_result)
 }
 
 /// Write migration.sql and snapshot.json to `{out_dir}/{tag}/`.

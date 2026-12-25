@@ -1,0 +1,25 @@
+# use drizzle::sqlite::prelude::*;
+# use drizzle::sqlite::builder::QueryBuilder;
+# #[SQLiteTable(name = "users")]
+# struct User {
+#     #[column(primary)]
+#     id: i32,
+#     name: String,
+#     #[column(unique)]
+#     email: Option<String>,
+# }
+# #[SQLiteTable(name = "posts")]
+# struct Post {
+#     #[column(primary)]
+#     id: i32,
+#     #[column(references = User::id)]
+#     author_id: i32,
+#     title: String,
+# }
+# #[derive(SQLiteSchema)]
+# struct Schema {
+#     user: User,
+#     post: Post,
+# }
+# let db = QueryBuilder::new::<Schema>();
+# let Schema { user, post } = Schema::new();

@@ -50,7 +50,7 @@
 //!   ([`scope`], [`MarkerScopeValidFor`]);
 //! - decodes a column from the nullable side of an outer join as `T`
 //!   instead of `Option<T>` ([`MarkerColumnCountValid`]);
-//! - selects a non-aggregate column that is not in GROUP BY
+//! - selects a plain column next to an aggregate without grouping it
 //!   ([`MarkerAggValidFor`]);
 //! - calls a clause out of order, such as `.r#where(...)` after
 //!   `.limit(...)` ([`ClauseAllowed`]);
@@ -71,26 +71,12 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![recursion_limit = "512"]
 
-#[cfg(not(feature = "std"))]
-extern crate alloc;
+/// The macros name the allocating types through this, for crates without
+/// `std`.
+#[doc(hidden)]
+pub extern crate alloc;
 
-// Prelude for std/alloc compatibility
 pub(crate) mod prelude {
-    // Re-export alloc types for std builds too (they're the same underlying types)
-    #[cfg(feature = "std")]
-    pub use std::{
-        borrow::Cow,
-        boxed::Box,
-        collections::{HashMap, HashSet},
-        format,
-        rc::Rc,
-        string::{String, ToString},
-        sync::Arc,
-        vec,
-        vec::Vec,
-    };
-
-    #[cfg(not(feature = "std"))]
     pub use alloc::{
         borrow::Cow,
         boxed::Box,
@@ -100,12 +86,13 @@ pub(crate) mod prelude {
         vec::Vec,
     };
 
-    #[cfg(all(not(feature = "std"), feature = "alloc"))]
+    #[cfg(any(feature = "std", feature = "alloc"))]
     pub use alloc::{rc::Rc, sync::Arc};
 
-    // For no_std, use hashbrown instead of std::collections::{HashMap, HashSet}
     #[cfg(not(feature = "std"))]
     pub use hashbrown::{HashMap, HashSet};
+    #[cfg(feature = "std")]
+    pub use std::collections::{HashMap, HashSet};
 }
 
 pub mod bind;
@@ -122,6 +109,9 @@ pub mod helpers;
 pub mod join;
 #[cfg(feature = "serde")]
 pub mod json;
+#[doc(hidden)]
+pub mod model;
+pub mod order;
 pub mod pagination;
 pub mod param;
 pub mod placeholder;
@@ -158,11 +148,15 @@ pub use derived::{
 pub use dialect::{
     Dialect, DialectSupports, DialectTypes, MySQLDialect, PostgresDialect, SQLiteDialect, feature,
 };
-pub use join::{Join, JoinType, LateralArg, LateralSource};
+pub use join::{
+    Join, JoinArg, JoinNatural, JoinSource, JoinType, JoinUsing, LateralArg, LateralSource,
+    Natural, Using, natural, using,
+};
 #[cfg(feature = "serde")]
 pub use json::Json;
+pub use order::{OrderBy, OrderExpr, OrderTerm, Ordered, OutputAlias, asc, desc, output_alias};
 pub use pagination::PaginationArg;
-pub use param::{OwnedParam, Param, ParamBind, ParamSet};
+pub use param::{Param, ParamBind, ParamSet};
 pub use placeholder::*;
 #[cfg(feature = "query")]
 pub use relation::{AssembleRel, CardWrap, Many, One, OptionalOne, RelationDef};
@@ -173,15 +167,14 @@ pub use relation::{
 #[doc(hidden)]
 pub use row::AnyNullProbe;
 pub use row::{
-    DecodeSelectedRef, ExprValueType, FromDrizzleRow, GroupByIdentity, HasSelectModel, IntoGroupBy,
-    IntoSelectTarget, JoinedStarRow, LeftLateralSelection, MarkerAggValidFor,
-    MarkerColumnCountValid, MarkerScopeValidFor, NullProbeRow, PkGroup, ResolveRow, RowColumnList,
+    DecodeSelectedRef, ExprValueType, FromDrizzleRow, GroupByIdentity, GroupedBy, HasSelectModel,
+    IntoGroupBy, IntoSelectTarget, JoinedStarRow, LeftLateralSelection, MarkerAggValidFor,
+    MarkerColumnCountValid, MarkerScopeValidFor, NullProbeRow, ResolveRow, RowColumnList,
     SQLTypeToRust, SelectAs, SelectAsFrom, SelectCols, SelectExpr, SelectStar, SelectTableFields,
     SelectedExpressionList, TableFields, WrapNullable,
 };
 #[doc(hidden)]
-pub use row::{MaybeNull, ProjectionIn};
-pub use schema::{OrderBy, OrderTerm, Ordered, asc, desc};
+pub use row::{FieldOfColumn, ProjectionIn};
 // With both PostgreSQL drivers enabled, the row conversions take the shared
 // `postgres-types` items from `tokio_postgres`; `postgres` is still a needed
 // dependency for `postgres-sync`-only builds.
@@ -189,13 +182,14 @@ pub use schema::{OrderBy, OrderTerm, Ordered, asc, desc};
 use ::postgres as _;
 
 pub use scope::{
-    AliasKey, FromMarker, FullJoin, HasScope, InnerJoin, JoinStep, Lateral, LeftJoin, OuterJoined,
-    RightJoin, ScopeContains, ScopeEntry, Scoped, SelectSources, SetOperand, Src,
+    AliasKey, AnyColumn, ColumnSource, FromMarker, FullJoin, HasScope, InnerJoin, JoinStep,
+    Lateral, LeftJoin, OuterJoined, RightJoin, ScopeContains, ScopeEntry, Scoped, SelectSources,
+    SetOperand, Src,
 };
 pub use sql::{
     ColumnDialect, ColumnFlags, ColumnRef, ColumnSqlRef, ConstraintRef, EnumVariantRef,
-    ForeignKeyRef, OwnedSQL, OwnedSQLChunk, PrimaryKeyRef, SQL, SQLChunk, SQLEnumVariants,
-    TableDialect, TableRef, TableSqlRef, Token, enum_default_literal,
+    ForeignKeyRef, MySQLValues, PrimaryKeyRef, SQL, SQLChunk, SQLEnumVariants, TableDialect,
+    TableRef, TableSqlRef, Token, enum_default_literal, str_eq,
 };
 pub use traits::*;
 

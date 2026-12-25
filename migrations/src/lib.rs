@@ -119,6 +119,8 @@
 //! drizzle migrate
 //! ```
 
+#[doc(hidden)]
+pub mod attributes;
 pub mod build;
 pub mod collection;
 pub mod config;
@@ -192,4 +194,4 @@ pub use generate::{
 pub use renames::{CreateHint, RenameAnswer, RenameKind, RenameQuestion, rename_questions};
 
 // Build-time generation helpers (no CLI)
-pub use build::{BuildError, Casing, Config, Output, run};
+pub use build::{BuildError, Config, Output, run};

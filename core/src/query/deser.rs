@@ -11,7 +11,6 @@ use crate::error::DrizzleError;
 use crate::prelude::*;
 use crate::relation::RelationDef;
 
-use super::builder::BuildRow;
 use super::row::QueryRow;
 use super::store::RelEntry;
 
@@ -75,37 +74,16 @@ pub trait DeserializeStore: Sized {
     ///
     /// # Errors
     /// Returns `DrizzleError` if a JSON column is missing or fails to decode.
-    fn from_json_columns<F>(next: &mut F) -> Result<Self, DrizzleError>
+    fn from_json_columns<'r, F>(next: &mut F) -> Result<Self, DrizzleError>
     where
-        F: FnMut() -> Result<Option<String>, DrizzleError>;
-
-    /// Reads relation JSON columns through a by-name lookup.
-    ///
-    /// Each entry in the chain requests its own relation name, so callers
-    /// holding column-keyed rows need no positional bookkeeping. A lookup
-    /// result of `Ok(None)` means the column was SQL `NULL` or absent.
-    ///
-    /// # Errors
-    /// Returns `DrizzleError` if the lookup fails or a JSON column fails to
-    /// decode.
-    fn from_named_json_columns<F>(lookup: &mut F) -> Result<Self, DrizzleError>
-    where
-        F: FnMut(&str) -> Result<Option<String>, DrizzleError>;
+        F: FnMut() -> Result<Option<Cow<'r, str>>, DrizzleError>;
 }
 
 impl DeserializeStore for () {
     #[inline]
-    fn from_json_columns<F>(_next: &mut F) -> Result<Self, DrizzleError>
+    fn from_json_columns<'r, F>(_next: &mut F) -> Result<Self, DrizzleError>
     where
-        F: FnMut() -> Result<Option<String>, DrizzleError>,
-    {
-        Ok(())
-    }
-
-    #[inline]
-    fn from_named_json_columns<F>(_lookup: &mut F) -> Result<Self, DrizzleError>
-    where
-        F: FnMut(&str) -> Result<Option<String>, DrizzleError>,
+        F: FnMut() -> Result<Option<Cow<'r, str>>, DrizzleError>,
     {
         Ok(())
     }
@@ -140,25 +118,14 @@ where
     Data: FromJsonColumn,
     Rest: DeserializeStore,
 {
-    fn from_json_columns<F>(next: &mut F) -> Result<Self, DrizzleError>
+    fn from_json_columns<'r, F>(next: &mut F) -> Result<Self, DrizzleError>
     where
-        F: FnMut() -> Result<Option<String>, DrizzleError>,
+        F: FnMut() -> Result<Option<Cow<'r, str>>, DrizzleError>,
     {
         let json = next()?;
         let data = Data::from_json_column(json.as_deref(), Rel::NAME)
             .map_err(|e| DrizzleError::Other(format!("relation '{}': {e}", Rel::NAME).into()))?;
         let rest = Rest::from_json_columns(next)?;
-        Ok(Self::new(data, rest))
-    }
-
-    fn from_named_json_columns<F>(lookup: &mut F) -> Result<Self, DrizzleError>
-    where
-        F: FnMut(&str) -> Result<Option<String>, DrizzleError>,
-    {
-        let json = lookup(Rel::NAME)?;
-        let data = Data::from_json_column(json.as_deref(), Rel::NAME)
-            .map_err(|e| DrizzleError::Other(format!("relation '{}': {e}", Rel::NAME).into()))?;
-        let rest = Rest::from_named_json_columns(lookup)?;
         Ok(Self::new(data, rest))
     }
 }
@@ -349,6 +316,11 @@ where
     }
 }
 
+/// The key of an object, copied only when it has escapes. (serde copies a bare
+/// `Cow` every time.)
+#[derive(Deserialize)]
+struct Key<'a>(#[serde(borrow)] Cow<'a, str>);
+
 impl<'de, Base, Store> Deserialize<'de> for QueryRow<Base, Store>
 where
     Base: JsonObjectDecoder<'de>,
@@ -378,8 +350,8 @@ where
                 let mut base = Base::begin();
                 let mut store = Store::begin();
 
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    let key = key.as_ref();
+                while let Some(key) = map.next_key::<Key<'de>>()? {
+                    let key = &*key.0;
                     if Base::decode_field(&mut base, key, &mut map)? {
                         continue;
                     }
@@ -397,98 +369,39 @@ where
     }
 }
 
-// =============================================================================
-// JSON-text row transport
-// =============================================================================
-
-/// A relational query row transported entirely as JSON text columns.
+/// Reads a row without relations, for the `Deserialize` impl of a generated
+/// select model.
 ///
-/// Produced by [`build_query_sql`](super::build_query_sql) with
-/// `wrap_base_json = true`: the base model arrives as a single `"__base"`
-/// JSON text column (BLOBs hex-encoded in SQL) and each relation as a
-/// `"__rel_<name>"` JSON text column.
+/// # Errors
 ///
-/// This is the row shape for drivers whose rows are column-keyed serde
-/// objects rather than positional columns (Cloudflare D1 and Durable
-/// Objects). For those transports JSON text is also the only lossless value
-/// carrier: raw values cross the JS boundary as `f64`, truncating 64-bit
-/// integers, and raw blob bytes don't match the hex contract of the
-/// generated model decoders.
-#[derive(Debug)]
-pub struct JsonQueryRow {
-    /// JSON text of the `"__base"` column.
-    base: String,
-    /// `(relation name, JSON text)` pairs; `None` marks SQL `NULL`.
-    rels: Vec<(String, Option<String>)>,
-}
+/// When the value is not an object, or a column's value does not decode.
+#[doc(hidden)]
+pub fn deserialize_row<'de, Row, D>(deserializer: D) -> Result<Row, D::Error>
+where
+    Row: JsonObjectDecoder<'de>,
+    D: serde::Deserializer<'de>,
+{
+    struct RowVisitor<Row>(PhantomData<Row>);
 
-impl JsonQueryRow {
-    /// Parses the base model and every relation, assembling the public row.
-    ///
-    /// Relations resolve by name in whatever order `Rels` declares them, so
-    /// the transported column order is irrelevant.
-    ///
-    /// # Errors
-    /// Returns `DrizzleError` if the base or a relation's JSON fails to
-    /// decode.
-    pub fn into_row<Base, Rels>(mut self) -> Result<Rels::Row, DrizzleError>
-    where
-        Base: FromJsonObject,
-        Rels: BuildRow<Base>,
-        Rels::Store: DeserializeStore,
-    {
-        let base = Base::from_json_str(&self.base, "base")?;
-        let store = Rels::Store::from_named_json_columns(&mut |name| Ok(self.take_rel(name)))?;
-        Ok(Rels::assemble(base, store))
-    }
+    impl<'de, Row: JsonObjectDecoder<'de>> Visitor<'de> for RowVisitor<Row> {
+        type Value = Row;
 
-    /// Removes and returns the JSON text for `name`, once.
-    fn take_rel(&mut self, name: &str) -> Option<String> {
-        self.rels
-            .iter_mut()
-            .find(|(rel, _)| rel == name)
-            .and_then(|(_, json)| json.take())
-    }
-}
-
-impl<'de> Deserialize<'de> for JsonQueryRow {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct RowVisitor;
-
-        impl<'de> Visitor<'de> for RowVisitor {
-            type Value = JsonQueryRow;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a relational query row object")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut base = None;
-                let mut rels = Vec::new();
-
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    if key == "__base" {
-                        base = Some(map.next_value()?);
-                    } else if let Some(name) = key.strip_prefix("__rel_") {
-                        rels.push((name.to_owned(), map.next_value()?));
-                    } else {
-                        map.next_value::<IgnoredAny>()?;
-                    }
-                }
-
-                let base = base.ok_or_else(|| de::Error::missing_field("__base"))?;
-                Ok(JsonQueryRow { base, rels })
-            }
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a row JSON object")
         }
 
-        deserializer.deserialize_map(RowVisitor)
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Row, A::Error> {
+            let mut state = Row::begin();
+            while let Some(key) = map.next_key::<Key<'de>>()? {
+                if !Row::decode_field(&mut state, &key.0, &mut map)? {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Row::finish(state)
+        }
     }
+
+    deserializer.deserialize_map(RowVisitor(PhantomData))
 }
 
 // =============================================================================
@@ -501,6 +414,77 @@ impl<'de> Deserialize<'de> for JsonQueryRow {
 /// column's codec, so the generated code never names the JSON library.
 pub type RawJson = serde_json::Value;
 
+/// Reads the map's next value as `column`, converted by `decode`.
+///
+/// # Errors
+///
+/// The error of the map, or of `decode` with the column's name.
+#[doc(hidden)]
+pub fn decode_column<'de, T, A: MapAccess<'de>>(
+    map: &mut A,
+    column: &str,
+    decode: fn(RawJson) -> Result<T, DrizzleError>,
+) -> Result<T, A::Error> {
+    decode(map.next_value()?).map_err(|error| column_error(column, &error))
+}
+
+/// Like [`decode_column`], with `None` for `null`.
+///
+/// # Errors
+///
+/// The same as [`decode_column`].
+#[doc(hidden)]
+pub fn decode_nullable_column<'de, T, A: MapAccess<'de>>(
+    map: &mut A,
+    column: &str,
+    decode: fn(RawJson) -> Result<T, DrizzleError>,
+) -> Result<Option<T>, A::Error> {
+    let raw: RawJson = map.next_value()?;
+    if raw.is_null() {
+        return Ok(None);
+    }
+    decode(raw)
+        .map(Some)
+        .map_err(|error| column_error(column, &error))
+}
+
+fn column_error<E: de::Error>(column: &str, error: &DrizzleError) -> E {
+    E::custom(format!("field '{column}': {error}"))
+}
+
+fn conversion_error(message: impl fmt::Display) -> DrizzleError {
+    DrizzleError::ConversionError(message.to_string().into())
+}
+
+/// Decodes a boolean, which SQLite and MySQL store as `0` or `1`.
+///
+/// # Errors
+///
+/// When the value is neither a boolean nor an integer.
+#[doc(hidden)]
+pub fn decode_bool(raw: RawJson) -> Result<bool, DrizzleError> {
+    raw.as_bool()
+        .or_else(|| raw.as_i64().map(|value| value != 0))
+        .ok_or_else(|| conversion_error(format_args!("expected a boolean, got {raw}")))
+}
+
+/// Decodes a value from its text, such as a UUID.
+///
+/// # Errors
+///
+/// When the value is not a string or not the text of a `T`.
+#[doc(hidden)]
+pub fn decode_text<T>(raw: RawJson) -> Result<T, DrizzleError>
+where
+    T: FromStr,
+    T::Err: fmt::Display,
+{
+    let text = raw
+        .as_str()
+        .ok_or_else(|| conversion_error(format_args!("expected a string, got {raw}")))?;
+    text.parse().map_err(conversion_error)
+}
+
 /// Decodes a JSON column whose storage is text, such as a SQLite JSON
 /// column.
 ///
@@ -510,35 +494,14 @@ pub type RawJson = serde_json::Value;
 ///
 /// # Errors
 ///
-/// Returns a serde error naming `column` when the document does not match
-/// `T`.
+/// When the document does not match `T`.
 #[doc(hidden)]
-pub fn decode_json_text<T, E>(raw: RawJson, column: &str) -> Result<T, E>
-where
-    T: DeserializeOwned,
-    E: de::Error,
-{
-    let decoded = match raw {
+pub fn decode_json_text<T: DeserializeOwned>(raw: RawJson) -> Result<T, DrizzleError> {
+    match raw {
         serde_json::Value::String(text) => serde_json::from_str(&text),
         value => serde_json::from_value(value),
-    };
-    decoded.map_err(|e| E::custom(format!("field '{column}': invalid JSON: {e}")))
-}
-
-/// Decodes JSON bytes, such as a JSON document stored in a BLOB.
-///
-/// # Errors
-///
-/// Returns a serde error naming `column` when `bytes` are not a JSON
-/// document matching `T`.
-#[doc(hidden)]
-pub fn decode_json_bytes<T, E>(bytes: &[u8], column: &str) -> Result<T, E>
-where
-    T: DeserializeOwned,
-    E: de::Error,
-{
-    serde_json::from_slice(bytes)
-        .map_err(|e| E::custom(format!("field '{column}': invalid JSON blob: {e}")))
+    }
+    .map_err(|error| conversion_error(format_args!("invalid JSON: {error}")))
 }
 
 /// Decodes a PostgreSQL `bytea` column from a relational projection.
@@ -549,10 +512,9 @@ where
 ///
 /// # Errors
 ///
-/// Returns a serde error naming `column` when the value is not hex text.
-#[doc(hidden)]
-pub fn decode_postgres_bytea<E: de::Error>(raw: RawJson, column: &str) -> Result<Vec<u8>, E> {
-    let invalid = || E::custom(format!("field '{column}': expected bytea hex text"));
+/// When the value is not hex text.
+pub fn decode_postgres_bytea(raw: RawJson) -> Result<Vec<u8>, DrizzleError> {
+    let invalid = || conversion_error("expected bytea hex text");
     let serde_json::Value::String(text) = raw else {
         return Err(invalid());
     };
@@ -582,119 +544,19 @@ pub fn decode_postgres_bytea<E: de::Error>(raw: RawJson, column: &str) -> Result
 ///
 /// # Errors
 ///
-/// Returns a serde error naming `column` when the value is neither form, or
-/// names no variant of `T`.
+/// When the value is neither form, or names no variant of `T`.
 #[doc(hidden)]
-pub fn decode_enum_value<T, E>(raw: RawJson, column: &str) -> Result<T, E>
+pub fn decode_enum<T>(raw: &RawJson) -> Result<T, DrizzleError>
 where
     T: TryFrom<i64> + FromStr,
     <T as FromStr>::Err: fmt::Display,
-    E: de::Error,
 {
     match raw {
-        serde_json::Value::Number(number) => {
-            let value = number.as_i64().ok_or_else(|| {
-                E::custom(format!(
-                    "enum field '{column}': invalid integer value {number}"
-                ))
-            })?;
-            T::try_from(value).map_err(|_| {
-                E::custom(format!(
-                    "enum field '{column}': invalid integer value {value}"
-                ))
-            })
-        }
-        serde_json::Value::String(value) => T::from_str(&value)
-            .map_err(|error| E::custom(format!("enum field '{column}': {error}"))),
-        value => Err(E::custom(format!(
-            "enum field '{column}': expected string or integer, got {value}"
-        ))),
-    }
-}
-
-/// Deserializes JSON booleans that may be represented as `0` or `1`.
-pub struct JsonBool(pub bool);
-
-impl<'de> Deserialize<'de> for JsonBool {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct BoolVisitor;
-
-        impl Visitor<'_> for BoolVisitor {
-            type Value = JsonBool;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a boolean or integer")
-            }
-
-            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(JsonBool(value))
-            }
-
-            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(JsonBool(value != 0))
-            }
-
-            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(JsonBool(value != 0))
-            }
-        }
-
-        deserializer.deserialize_any(BoolVisitor)
-    }
-}
-
-/// Deserializes nullable JSON booleans that may be represented as `0` or `1`.
-pub struct JsonOptionalBool(pub Option<bool>);
-
-impl<'de> Deserialize<'de> for JsonOptionalBool {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct OptionalBoolVisitor;
-
-        impl<'de> Visitor<'de> for OptionalBoolVisitor {
-            type Value = JsonOptionalBool;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a nullable boolean or integer")
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(JsonOptionalBool(None))
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(JsonOptionalBool(None))
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                JsonBool::deserialize(deserializer).map(|value| JsonOptionalBool(Some(value.0)))
-            }
-        }
-
-        deserializer.deserialize_option(OptionalBoolVisitor)
+        serde_json::Value::String(name) => name.parse().map_err(conversion_error),
+        value => value
+            .as_i64()
+            .and_then(|value| T::try_from(value).ok())
+            .ok_or_else(|| conversion_error(format_args!("{value} is no variant of the enum"))),
     }
 }
 
@@ -756,84 +618,68 @@ where
 mod tests {
     use super::*;
 
-    fn parse_row(json: &str) -> JsonQueryRow {
-        serde_json::from_str(json).expect("row should deserialize")
+    fn decode<T>(
+        json: &str,
+        decode: fn(RawJson) -> Result<T, DrizzleError>,
+    ) -> serde_json::Result<Option<T>> {
+        struct Column<T>(fn(RawJson) -> Result<T, DrizzleError>);
+        impl<'de, T> Visitor<'de> for Column<T> {
+            type Value = Option<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a row")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Option<T>, A::Error> {
+                map.next_key::<String>()?;
+                decode_nullable_column(&mut map, "tags", self.0)
+            }
+        }
+        let json = format!(r#"{{"tags":{json}}}"#);
+        serde::Deserializer::deserialize_map(
+            &mut serde_json::Deserializer::from_str(&json),
+            Column(decode),
+        )
     }
 
     #[test]
-    fn json_query_row_splits_base_and_relation_columns() {
-        let mut row = parse_row(
-            r#"{"__base":"{\"id\":1}","__rel_posts":"[]","__rel_author":null,"noise":42}"#,
+    fn json_text_columns_parse_the_embedded_document() {
+        let numbers = decode_json_text::<Vec<i64>>;
+        assert_eq!(decode(r#""[1,2]""#, numbers).unwrap(), Some(vec![1, 2]));
+        assert_eq!(decode("[1,2]", numbers).unwrap(), Some(vec![1, 2]));
+        assert_eq!(decode("null", numbers).unwrap(), None);
+    }
+
+    #[test]
+    fn errors_name_the_column() {
+        let error = decode(r#""oops""#, decode_json_text::<Vec<i64>>).unwrap_err();
+        assert!(error.to_string().contains("field 'tags'"), "{error}");
+    }
+
+    #[test]
+    fn enums_are_names_or_integers() {
+        assert_eq!(
+            decode("5", |raw| decode_enum::<i32>(&raw)).unwrap(),
+            Some(5)
         );
-
-        assert_eq!(row.base, r#"{"id":1}"#);
-        assert_eq!(row.take_rel("posts").as_deref(), Some("[]"));
-        assert_eq!(row.take_rel("posts"), None, "each relation decodes once");
-        assert_eq!(row.take_rel("author"), None, "SQL NULL maps to None");
-        assert_eq!(row.take_rel("missing"), None);
+        assert_eq!(
+            decode(r#""6""#, |raw| decode_enum::<i32>(&raw)).unwrap(),
+            Some(6)
+        );
+        assert!(decode("true", |raw| decode_enum::<i32>(&raw)).is_err());
     }
 
     #[test]
-    fn json_query_row_requires_base_column() {
-        let error = serde_json::from_str::<JsonQueryRow>(r#"{"__rel_posts":"[]"}"#)
-            .expect_err("a row without __base is malformed");
-        assert!(error.to_string().contains("__base"));
+    fn booleans_are_booleans_or_integers() {
+        assert_eq!(decode("true", decode_bool).unwrap(), Some(true));
+        assert_eq!(decode("0", decode_bool).unwrap(), Some(false));
+        assert!(decode(r#""yes""#, decode_bool).is_err());
     }
 
     #[test]
-    fn into_row_parses_base_json() {
-        let row = parse_row(r#"{"__base":"{\"id\":7,\"name\":\"a\"}"}"#);
-        let value = row
-            .into_row::<serde_json::Value, ()>()
-            .expect("base JSON should parse");
-        assert_eq!(value["id"], 7);
-        assert_eq!(value["name"], "a");
-    }
-
-    #[test]
-    fn json_text_fields_parse_the_embedded_document() {
-        let embedded = RawJson::String(r#"{"id":7}"#.into());
-        let value: serde_json::Value =
-            decode_json_text::<_, serde_json::Error>(embedded, "meta").unwrap();
-        assert_eq!(value["id"], 7);
-
-        let native: Vec<i64> =
-            decode_json_text::<_, serde_json::Error>(serde_json::json!([1, 2]), "tags").unwrap();
-        assert_eq!(native, [1, 2]);
-
-        let error =
-            decode_json_text::<Vec<i64>, serde_json::Error>(RawJson::String("oops".into()), "tags")
-                .unwrap_err();
-        assert!(error.to_string().contains("field 'tags'"));
-    }
-
-    #[test]
-    fn json_bytes_fields_report_the_column() {
-        let tags: Vec<i64> = decode_json_bytes::<_, serde_json::Error>(b"[3]", "tags").unwrap();
-        assert_eq!(tags, [3]);
-        let error = decode_json_bytes::<Vec<i64>, serde_json::Error>(b"{", "tags").unwrap_err();
-        assert!(error.to_string().contains("field 'tags'"));
-    }
-
-    #[test]
-    fn enum_values_accept_names_and_integers() {
-        let from_integer: i32 =
-            decode_enum_value::<_, serde_json::Error>(serde_json::json!(5), "rank").unwrap();
-        assert_eq!(from_integer, 5);
-        let from_name: i32 =
-            decode_enum_value::<_, serde_json::Error>(serde_json::json!("6"), "rank").unwrap();
-        assert_eq!(from_name, 6);
-        let error = decode_enum_value::<i32, serde_json::Error>(serde_json::json!(true), "rank")
-            .unwrap_err();
-        assert!(error.to_string().contains("expected string or integer"));
-    }
-
-    #[test]
-    fn into_row_reports_invalid_base_json() {
-        let row = parse_row(r#"{"__base":"not json"}"#);
-        let error = row
-            .into_row::<serde_json::Value, ()>()
-            .expect_err("invalid base JSON should fail");
-        assert!(error.to_string().contains("base"));
+    fn bytea_is_hex_text() {
+        let bytes = decode(r#""\\x01ff""#, decode_postgres_bytea).unwrap();
+        assert_eq!(bytes, Some(vec![0x01, 0xff]));
+        assert!(decode(r#""\\x01f""#, decode_postgres_bytea).is_err());
     }
 }

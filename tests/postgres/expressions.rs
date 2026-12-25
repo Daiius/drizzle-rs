@@ -7,12 +7,12 @@
 #![cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
 
 use drizzle::core::expr::{
-    age, and, array_agg, bool_and, bool_or, clock_timestamp, count, currval, date_bin, date_trunc,
-    eq, every, extract, greatest, gt, initcap, is_not_null, least, left, localtime, localtimestamp,
-    lpad, make_date, make_timestamp, nextval, now, pi, regexp_match, regexp_match_flags,
-    regexp_replace, regexp_replace_flags, repeat, reverse, right, rpad, setval, split_part,
-    starts_with, stddev_pop, stddev_samp, string_agg, to_char, to_date, to_number, to_timestamp,
-    translate, var_pop, var_samp, variance,
+    age, and, array_agg, avg, avg_distinct, bool_and, bool_or, clock_timestamp, count, currval,
+    date_bin, date_trunc, eq, every, extract, greatest, gt, initcap, is_not_null, least, left,
+    localtime, localtimestamp, lpad, make_date, make_timestamp, nextval, now, pi, regexp_match,
+    regexp_match_flags, regexp_replace, regexp_replace_flags, repeat, reverse, right, rpad, setval,
+    split_part, starts_with, stddev_pop, stddev_samp, string_agg, to_char, to_date, to_number,
+    to_timestamp, translate, var_pop, var_samp, variance, window,
 };
 use drizzle::postgres::expr::{
     ilike, not_ilike, regex_match, regex_match_ci, regex_not_match, regex_not_match_ci,
@@ -237,6 +237,15 @@ fn statistical_boolean_and_collecting_aggregates(db: &mut TestDb<ExpressionSchem
         ])
         .execute();
 
+    // As a window function and with FILTER, which belong to the call itself.
+    let windowed: Vec<Option<f64>> = db.select(var_samp(rows.id).over(window())).from(rows).all();
+    assert_eq!(windowed, [Some(1.0); 3]);
+    let filtered: Option<f64> = db
+        .select(var_pop(rows.id).filter(eq(rows.active, true)))
+        .from(rows)
+        .get();
+    assert_eq!(filtered, Some(1.0));
+
     // ids 1, 2, 3: population variance 2/3, sample variance 1.
     let stats: Statistics = db
         .select((
@@ -277,6 +286,20 @@ fn statistical_boolean_and_collecting_aggregates(db: &mut TestDb<ExpressionSchem
     let mut gathered = gathered.unwrap();
     gathered.sort_unstable();
     assert_eq!(gathered, ["alice", "carol"]);
+
+    // The array of a nullable column has its NULLs.
+    db.insert(rows)
+        .value(InsertExpressionRow::new("dave", false).with_quantity(7))
+        .execute();
+    let quantities: Option<Vec<Option<i32>>> = db
+        .select(array_agg(rows.quantity))
+        .from(rows)
+        .r#where(eq(rows.active, false))
+        .get();
+    let mut quantities = quantities.unwrap();
+    quantities.sort_unstable();
+    assert_eq!(quantities.last(), Some(&Some(7)), "{quantities:?}");
+    db.delete(rows).r#where(eq(rows.name, "dave")).execute();
 
     let filtered: (i64, i64) = db
         .select((
@@ -502,6 +525,16 @@ fn temporal_functions(db: &mut TestDb<ExpressionSchema>) {
     let truncated = truncated.expect("a row");
     assert_eq!(truncated, ("2024-01-01".to_string(), 29.0));
 
+    // The bound numbers are different values in the two places they are written.
+    let hour = || extract("hour", make_timestamp(2024, 2, 29, 13, 45, 30));
+    let grouped: Vec<(f64, i64)> = db
+        .select((hour(), count(())))
+        .from(rows)
+        .r#where(eq(rows.name, "alice"))
+        .group_by(hour())
+        .all();
+    assert_eq!(grouped, [(13.0, 1)]);
+
     let epoch: Option<String> = db
         .select(to_char(to_timestamp(86_400), "YYYY-MM-DD"))
         .from(rows)
@@ -578,4 +611,37 @@ fn sequence_functions(db: &mut TestDb<ExpressionSchema>) {
         .get()
         .expect("a row");
     assert_eq!(next_id, 102);
+}
+
+/// PostgreSQL averages integers, and sums `bigint`, as `numeric`.
+#[drizzle::test]
+fn integer_averages_and_bigint_sums(db: &mut TestDb<ExpressionSchema>) {
+    let ExpressionSchema { rows } = schema;
+    db.insert(rows)
+        .values([
+            InsertExpressionRow::new("alice", true),
+            InsertExpressionRow::new("bob", true),
+            InsertExpressionRow::new("carol", false),
+        ])
+        .execute();
+
+    let averages: (Option<f64>, Option<f64>, Option<f64>) = db
+        .select((
+            avg(rows.id),
+            avg_distinct(rows.id),
+            avg(count(rows.id)).over(window()),
+        ))
+        .from(rows)
+        .get();
+    assert_eq!(averages, (Some(2.0), Some(2.0), Some(3.0)));
+
+    #[cfg(feature = "rust-decimal")]
+    {
+        let total: Vec<Option<rust_decimal::Decimal>> = db
+            .select(drizzle::core::expr::sum(count(rows.id)).over(window()))
+            .from(rows)
+            .group_by(rows.active)
+            .all();
+        assert_eq!(total, [Some(3.into()); 2]);
+    }
 }

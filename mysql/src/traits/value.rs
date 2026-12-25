@@ -1,7 +1,7 @@
 //! [`DrizzleMySQLColumn`], for custom column types, and the JSON projection
 //! metadata of the built-in SQL type markers.
 
-use crate::values::{MySQLValue, OwnedMySQLValue};
+use crate::values::MySQLValue;
 use drizzle_core::error::DrizzleError;
 
 /// A Rust type that can be stored in a `MySQL` column.
@@ -51,6 +51,43 @@ use drizzle_core::error::DrizzleError;
 /// assert_eq!(U32Be::decode(value).unwrap().0, 7);
 /// assert!(U32Be::decode(MySQLValue::Int(7)).is_err());
 /// ```
+///
+/// Table models read the type with [`decode`](Self::decode). For a query to
+/// return it by itself or in a tuple, or as a field of a
+/// `#[derive(MySQLFromRow)]` struct, the type also has to be a row of one
+/// column:
+///
+/// ```
+/// # use drizzle_core::error::DrizzleError;
+/// # use drizzle_mysql::{traits::DrizzleMySQLColumn, types::BigInt, values::MySQLValue};
+/// use drizzle_core::{Cons, FromDrizzleRow, Nil, RowColumnList};
+/// use drizzle_mysql::driver::{MySQLRow, MySQLRowAccess};
+///
+/// struct Cents(i64);
+/// # impl DrizzleMySQLColumn for Cents {
+/// #     type SQLType = BigInt;
+/// #     const SQL_TYPE: &'static str = "BIGINT";
+/// #     fn decode(value: MySQLValue<'_>) -> Result<Self, DrizzleError> {
+/// #         let MySQLValue::Int(value) = value else {
+/// #             return Err(DrizzleError::ConversionError("not an integer".into()));
+/// #         };
+/// #         Ok(Self(value))
+/// #     }
+/// #     fn encode(&self) -> MySQLValue<'_> { MySQLValue::Int(self.0) }
+/// # }
+///
+/// impl<'row, R: MySQLRowAccess + ?Sized> FromDrizzleRow<MySQLRow<'row, R>> for Cents {
+///     const COLUMN_COUNT: usize = 1;
+///
+///     fn from_row_at(row: &MySQLRow<'row, R>, offset: usize) -> Result<Self, DrizzleError> {
+///         row.decode_column(offset)
+///     }
+/// }
+///
+/// impl<'row, R: MySQLRowAccess + ?Sized> RowColumnList<MySQLRow<'row, R>> for Cents {
+///     type Columns = Cons<Self, Nil>;
+/// }
+/// ```
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be used as a MySQL column type",
     note = "add #[derive(MySQLEnum)] for enum types, or implement DrizzleMySQLColumn"
@@ -63,6 +100,11 @@ pub trait DrizzleMySQLColumn: Sized {
     /// The column type written into the DDL, such as `BINARY(4)`, `TEXT` or
     /// `BIGINT UNSIGNED`.
     const SQL_TYPE: &'static str;
+
+    /// Whether the type is an SQL expression by itself, as the enums are that
+    /// drizzle's derive macros handle.
+    #[doc(hidden)]
+    const IS_EXPRESSION: bool = false;
 
     /// Decodes a value read from the database.
     ///
@@ -80,7 +122,7 @@ pub trait DrizzleMySQLColumn: Sized {
     ///
     /// The default calls [`encode`](Self::encode) and copies the result.
     /// Override it when the type can move its buffer into the value instead.
-    fn encode_owned(self) -> OwnedMySQLValue {
+    fn encode_owned(self) -> MySQLValue<'static> {
         self.encode().into_owned()
     }
 
@@ -104,7 +146,7 @@ pub trait DrizzleMySQLColumn: Sized {
             value,
             <Self::SQLType as MySQLColumnType>::JSON_STORAGE,
         )?;
-        Self::decode(value.into())
+        Self::decode(value)
     }
 }
 

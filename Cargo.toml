@@ -32,6 +32,7 @@ members = [
   "cli",
   "seed",
   "bench/runner",
+  "tests/no_std",
 ]
 exclude = [
   "examples/orm-comparison/drizzle",
@@ -66,7 +67,6 @@ drizzle-sqlite = { path = "./sqlite", version = "=0.5.0", default-features = fal
 drizzle-migrations = { path = "./migrations", version = "=0.5.0" }
 drizzle-types = { path = "./types", version = "=0.5.0", default-features = false }
 drizzle-seed = { path = "./seed", version = "=0.5.0", default-features = false }
-anyhow = { version = "1.0" }
 clap = { version = "4.5", features = ["derive", "env", "color"] }
 bytes = { version = "1.11.1" }
 compact_str = { version = "0.10", default-features = false }
@@ -75,7 +75,6 @@ hashbrown = { version = "0.17", default-features = false, features = [
 ] }
 futures-util = { version = "0.3" }
 libsql = { version = ">=0.9.1, <0.11" }
-pastey = { version = "0.2" }
 rand = { version = "0.10" }
 # 0.40 is supported for rusqlite-only builds. Lock the workspace on 0.39:
 # rusqlite 0.40 bundles SQLite 3.53, which duplicate-symbols with libsql-ffi
@@ -156,6 +155,7 @@ eframe = { version = "0.33" }
 bytes = { workspace = true }
 compact_str = { workspace = true }
 trybuild = { version = "1.0" }
+tempfile = { workspace = true }
 glob = { workspace = true }
 
 # External crates for type inference tests
@@ -170,10 +170,12 @@ bit-vec = { workspace = true }
 [[bench]]
 name = "sqlite"
 harness = false
+required-features = ["sqlite"]
 
 [[bench]]
 name = "postgres"
 harness = false
+required-features = ["postgres"]
 
 [features]
 # Mutant schemata for the oracles in oracles/: compiles every mutant of the
@@ -190,6 +192,7 @@ default = ["std"]
 # Standard library support (enabled by default)
 std = [
   "drizzle-core/std",
+  "drizzle-macros/std",
   "drizzle-types/std",
   "drizzle-sqlite?/std",
   "drizzle-postgres?/std",
@@ -207,6 +210,7 @@ alloc = [
 ]
 
 rusqlite = [
+  "std",
   "sqlite",
   "drizzle-seed/sqlite",
   "dep:rusqlite",
@@ -215,6 +219,7 @@ rusqlite = [
   "drizzle-core/rusqlite",
 ]
 turso = [
+  "std",
   "sqlite",
   "drizzle-seed/sqlite",
   "dep:turso",
@@ -224,6 +229,7 @@ turso = [
   "drizzle-sqlite?/turso",
 ]
 libsql = [
+  "std",
   "sqlite",
   "drizzle-seed/sqlite",
   "dep:libsql",
@@ -246,11 +252,12 @@ d1 = [
   "dep:uuid",
   "uuid/js",
   "drizzle-sqlite?/d1",
+  "drizzle-macros/d1",
 ]
 # Cloudflare Durable Objects SQL storage (sync, WASM-only) — enable when
 # targeting wasm32-unknown-unknown inside a Durable Object. Wraps
 # `worker::SqlStorage` obtained from `state.storage().sql()`. Unlike D1, this
-# driver supports transactions (via BEGIN/COMMIT SQL) and savepoints.
+# driver supports transactions (via `transactionSync`) and savepoints.
 durable = [
   "std",
   "sqlite",
@@ -261,6 +268,7 @@ durable = [
   "dep:uuid",
   "uuid/js",
   "drizzle-sqlite?/durable",
+  "drizzle-macros/durable",
 ]
 serde = [
   "dep:serde_json",
@@ -284,7 +292,6 @@ uuid = [
   "drizzle-mysql?/uuid",
   "drizzle-macros/uuid",
   "drizzle-core/uuid",
-  "drizzle-types/uuid",
   "rusqlite?/uuid",
 ]
 
@@ -329,6 +336,7 @@ tracing = [
 
 # Relational Query API (db.query(table).with(...).find_many())
 query = [
+  "std",
   "drizzle-core/query",
   "drizzle-macros/query",
   "drizzle-sqlite?/query",
@@ -373,18 +381,22 @@ mysql-async = [
 
 # PostgreSQL driver feature flags
 postgres-sync = [
+  "std",
   "postgres",
   "dep:postgres",
+  "drizzle-migrations?/tokio-postgres",
   "drizzle-postgres?/postgres-sync",
   "drizzle-macros/postgres-sync",
 ]
 tokio-postgres = [
+  "std",
   "postgres",
   "dep:tokio-postgres",
   # Native dialing: `Config::connect` over TCP/UDS. Not part of the workspace
   # dep's own feature list so wasm builds can opt out — see `hyperdrive`.
   "tokio-postgres/runtime",
   "dep:tokio",
+  "drizzle-migrations?/tokio-postgres",
   "drizzle-postgres?/tokio-postgres",
   "drizzle-macros/tokio-postgres",
 ]
@@ -410,6 +422,7 @@ hyperdrive = [
   "dep:worker",
   "dep:uuid",
   "uuid/js",
+  "drizzle-migrations?/tokio-postgres",
   "drizzle-postgres?/tokio-postgres",
   "drizzle-macros/tokio-postgres",
 ]
@@ -418,6 +431,7 @@ hyperdrive = [
 # pre-decodes values into `Field` variants, so row decoding goes through
 # `AwsDataApiRow` in drizzle-postgres with its own `FromDrizzleRow` impls.
 aws-data-api = [
+  "std",
   "postgres",
   "dep:aws-sdk-rdsdata",
   "dep:aws-config",
@@ -433,7 +447,6 @@ drizzle-core = { workspace = true }
 drizzle-macros = { workspace = true }
 drizzle-migrations = { workspace = true, optional = true }
 drizzle-types = { workspace = true }
-pastey = { workspace = true }
 smallvec = { workspace = true }
 
 # Optional dependencies activated by features

@@ -3,9 +3,9 @@
 #[cfg(not(feature = "std"))]
 use crate::prelude::*;
 use crate::values::PostgresValue;
-use drizzle_core::expr::{AggregateKind, Expr, NonNull, Null, SQLExpr};
+use drizzle_core::expr::{AggregateKind, Expr, NonNull, Null, SQLExpr, raw_operator_sql};
 use drizzle_core::scope::Arg;
-use drizzle_core::sql::{SQL, SQLChunk, Token};
+use drizzle_core::sql::{SQL, Token};
 
 /// Wraps a containment operand in `CAST(operand AS JSONB)`.
 ///
@@ -143,7 +143,7 @@ impl JsonbOperand for Any {}
 ///
 /// let data = raw_non_null::<PostgresValue, Jsonb>("data");
 /// let address = json_get(data, "address"); // a `jsonb` expression
-/// assert_eq!(address.to_sql().sql(), "data -> CAST ($1 AS TEXT)");
+/// assert_eq!(address.to_sql().sql(), "data -> CAST($1 AS TEXT)");
 /// ```
 pub fn json_get<'a, E>(
     expr: E,
@@ -153,11 +153,11 @@ where
     E: Expr<'a, PostgresValue<'a>>,
     E::SQLType: JsonType,
 {
-    SQLExpr::new(
-        expr.to_sql()
-            .push(SQLChunk::Raw("->".into()))
-            .append(typed_param(PostgresValue::Text(key.into()), "TEXT")),
-    )
+    SQLExpr::new(raw_operator_sql(
+        expr.into_expr_sql(),
+        "->",
+        typed_param(PostgresValue::Text(key.into()), "TEXT"),
+    ))
 }
 
 /// Gets an array element by zero-based index (`->`), keeping the JSON type.
@@ -175,7 +175,7 @@ where
 ///
 /// let data = raw_non_null::<PostgresValue, Jsonb>("data");
 /// let first = json_get_idx(data, 0);
-/// assert_eq!(first.to_sql().sql(), "data -> CAST ($1 AS INTEGER)");
+/// assert_eq!(first.to_sql().sql(), "data -> CAST($1 AS INTEGER)");
 /// ```
 pub fn json_get_idx<'a, E>(
     expr: E,
@@ -185,11 +185,11 @@ where
     E: Expr<'a, PostgresValue<'a>>,
     E::SQLType: JsonType,
 {
-    SQLExpr::new(
-        expr.to_sql()
-            .push(SQLChunk::Raw("->".into()))
-            .append(typed_param(PostgresValue::Integer(index), "INTEGER")),
-    )
+    SQLExpr::new(raw_operator_sql(
+        expr.into_expr_sql(),
+        "->",
+        typed_param(PostgresValue::Integer(index), "INTEGER"),
+    ))
 }
 
 /// Gets an object field by key as `text` (`->>`).
@@ -207,7 +207,7 @@ where
 ///
 /// let data = raw_non_null::<PostgresValue, Jsonb>("data");
 /// let name = json_get_text(data, "name"); // a `text` expression
-/// assert_eq!(name.to_sql().sql(), "data ->> CAST ($1 AS TEXT)");
+/// assert_eq!(name.to_sql().sql(), "data ->> CAST($1 AS TEXT)");
 /// ```
 pub fn json_get_text<'a, E>(
     expr: E,
@@ -217,11 +217,11 @@ where
     E: Expr<'a, PostgresValue<'a>>,
     E::SQLType: JsonType,
 {
-    SQLExpr::new(
-        expr.to_sql()
-            .push(SQLChunk::Raw("->>".into()))
-            .append(typed_param(PostgresValue::Text(key.into()), "TEXT")),
-    )
+    SQLExpr::new(raw_operator_sql(
+        expr.into_expr_sql(),
+        "->>",
+        typed_param(PostgresValue::Text(key.into()), "TEXT"),
+    ))
 }
 
 /// Gets an array element by zero-based index as `text` (`->>`).
@@ -239,7 +239,7 @@ where
 ///
 /// let data = raw_non_null::<PostgresValue, Jsonb>("data");
 /// let first = json_get_text_idx(data, 0);
-/// assert_eq!(first.to_sql().sql(), "data ->> CAST ($1 AS INTEGER)");
+/// assert_eq!(first.to_sql().sql(), "data ->> CAST($1 AS INTEGER)");
 /// ```
 pub fn json_get_text_idx<'a, E>(
     expr: E,
@@ -249,11 +249,11 @@ where
     E: Expr<'a, PostgresValue<'a>>,
     E::SQLType: JsonType,
 {
-    SQLExpr::new(
-        expr.to_sql()
-            .push(SQLChunk::Raw("->>".into()))
-            .append(typed_param(PostgresValue::Integer(index), "INTEGER")),
-    )
+    SQLExpr::new(raw_operator_sql(
+        expr.into_expr_sql(),
+        "->>",
+        typed_param(PostgresValue::Integer(index), "INTEGER"),
+    ))
 }
 
 /// Gets the value at a path (`#>`), keeping the JSON type.
@@ -272,7 +272,7 @@ where
 ///
 /// let data = raw_non_null::<PostgresValue, Jsonb>("data");
 /// let city = json_get_path(data, "{address,city}");
-/// assert_eq!(city.to_sql().sql(), "data #> CAST ($1 AS TEXT[])");
+/// assert_eq!(city.to_sql().sql(), "data #> CAST($1 AS TEXT[])");
 /// ```
 pub fn json_get_path<'a, E>(
     expr: E,
@@ -282,11 +282,11 @@ where
     E: Expr<'a, PostgresValue<'a>>,
     E::SQLType: JsonType,
 {
-    SQLExpr::new(
-        expr.to_sql()
-            .push(SQLChunk::Raw("#>".into()))
-            .append(typed_param(PostgresValue::Text(path.into()), "TEXT[]")),
-    )
+    SQLExpr::new(raw_operator_sql(
+        expr.into_expr_sql(),
+        "#>",
+        typed_param(PostgresValue::Text(path.into()), "TEXT[]"),
+    ))
 }
 
 /// Gets the value at a path as `text` (`#>>`).
@@ -305,7 +305,7 @@ where
 ///
 /// let data = raw_non_null::<PostgresValue, Jsonb>("data");
 /// let city = json_get_path_text(data, "{address,city}");
-/// assert_eq!(city.to_sql().sql(), "data #>> CAST ($1 AS TEXT[])");
+/// assert_eq!(city.to_sql().sql(), "data #>> CAST($1 AS TEXT[])");
 /// ```
 pub fn json_get_path_text<'a, E>(
     expr: E,
@@ -315,11 +315,11 @@ where
     E: Expr<'a, PostgresValue<'a>>,
     E::SQLType: JsonType,
 {
-    SQLExpr::new(
-        expr.to_sql()
-            .push(SQLChunk::Raw("#>>".into()))
-            .append(typed_param(PostgresValue::Text(path.into()), "TEXT[]")),
-    )
+    SQLExpr::new(raw_operator_sql(
+        expr.into_expr_sql(),
+        "#>>",
+        typed_param(PostgresValue::Text(path.into()), "TEXT[]"),
+    ))
 }
 
 /// Tests whether the left `jsonb` value contains the right one (`@>`).
@@ -338,7 +338,7 @@ where
 ///
 /// let data = raw_non_null::<PostgresValue, Jsonb>("data");
 /// let cond = jsonb_contains(data, r#"{"role": "admin"}"#);
-/// assert_eq!(cond.to_sql().sql(), "data @> CAST ($1 AS JSONB)");
+/// assert_eq!(cond.to_sql().sql(), "data @> CAST($1 AS JSONB)");
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn jsonb_contains<'a, L, R>(
@@ -358,11 +358,11 @@ where
     R: Expr<'a, PostgresValue<'a>>,
     R::SQLType: JsonbOperand,
 {
-    SQLExpr::new(
-        left.to_sql()
-            .push(SQLChunk::Raw("@>".into()))
-            .append(jsonb_operand(right.to_sql())),
-    )
+    SQLExpr::new(raw_operator_sql(
+        left.into_expr_sql(),
+        "@>",
+        jsonb_operand(right.into_expr_sql()),
+    ))
 }
 
 /// Tests whether the left `jsonb` value is contained in the right one (`<@`).
@@ -381,7 +381,7 @@ where
 ///
 /// let data = raw_non_null::<PostgresValue, Jsonb>("data");
 /// let cond = jsonb_contained(data, r#"{"role": "admin", "active": true}"#);
-/// assert_eq!(cond.to_sql().sql(), "data <@ CAST ($1 AS JSONB)");
+/// assert_eq!(cond.to_sql().sql(), "data <@ CAST($1 AS JSONB)");
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn jsonb_contained<'a, L, R>(
@@ -401,11 +401,11 @@ where
     R: Expr<'a, PostgresValue<'a>>,
     R::SQLType: JsonbOperand,
 {
-    SQLExpr::new(
-        left.to_sql()
-            .push(SQLChunk::Raw("<@".into()))
-            .append(jsonb_operand(right.to_sql())),
-    )
+    SQLExpr::new(raw_operator_sql(
+        left.into_expr_sql(),
+        "<@",
+        jsonb_operand(right.into_expr_sql()),
+    ))
 }
 
 /// Tests whether a key exists at the top level of a `jsonb` value (`?`).
@@ -423,7 +423,7 @@ where
 ///
 /// let data = raw_non_null::<PostgresValue, Jsonb>("data");
 /// let cond = jsonb_exists_key(data, "email");
-/// assert_eq!(cond.to_sql().sql(), "data ? CAST ($1 AS TEXT)");
+/// assert_eq!(cond.to_sql().sql(), "data ? CAST($1 AS TEXT)");
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn jsonb_exists_key<'a, E>(
@@ -434,11 +434,11 @@ where
     E: Expr<'a, PostgresValue<'a>>,
     E::SQLType: JsonbType,
 {
-    SQLExpr::new(
-        expr.to_sql()
-            .push(SQLChunk::Raw("?".into()))
-            .append(typed_param(PostgresValue::Text(key.into()), "TEXT")),
-    )
+    SQLExpr::new(raw_operator_sql(
+        expr.into_expr_sql(),
+        "?",
+        typed_param(PostgresValue::Text(key.into()), "TEXT"),
+    ))
 }
 
 /// Tests whether any of the keys exists at the top level of a `jsonb` value (`?|`).
@@ -471,11 +471,11 @@ where
         .iter()
         .map(|k| PostgresValue::Text((*k).into()))
         .collect();
-    SQLExpr::new(
-        expr.to_sql()
-            .push(SQLChunk::Raw("?|".into()))
-            .append(SQL::param(PostgresValue::Array(arr))),
-    )
+    SQLExpr::new(raw_operator_sql(
+        expr.into_expr_sql(),
+        "?|",
+        SQL::param(PostgresValue::Array(arr)),
+    ))
 }
 
 /// Tests whether all of the keys exist at the top level of a `jsonb` value (`?&`).
@@ -508,11 +508,11 @@ where
         .iter()
         .map(|k| PostgresValue::Text((*k).into()))
         .collect();
-    SQLExpr::new(
-        expr.to_sql()
-            .push(SQLChunk::Raw("?&".into()))
-            .append(SQL::param(PostgresValue::Array(arr))),
-    )
+    SQLExpr::new(raw_operator_sql(
+        expr.into_expr_sql(),
+        "?&",
+        SQL::param(PostgresValue::Array(arr)),
+    ))
 }
 
 /// Method forms of the JSON operators, available on every `PostgreSQL` expression.
@@ -532,7 +532,7 @@ where
 ///
 /// let settings = raw_non_null::<PostgresValue, Jsonb>("settings");
 /// let theme = settings.json_get_path_text("{ui,theme}");
-/// assert_eq!(theme.to_sql().sql(), "settings #>> CAST ($1 AS TEXT[])");
+/// assert_eq!(theme.to_sql().sql(), "settings #>> CAST($1 AS TEXT[])");
 /// ```
 pub trait JsonExprExt<'a>: Expr<'a, PostgresValue<'a>> + Sized {
     /// Gets an object field by key (`->`), keeping the JSON type. See [`json_get`].

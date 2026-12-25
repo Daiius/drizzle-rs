@@ -7,6 +7,7 @@
 //! fragments (types, defaults, expressions) are written as stored.
 
 use crate::alloc_prelude::*;
+use crate::{Dialect, parens::parenthesize};
 use core::fmt::Write;
 
 use super::{
@@ -14,34 +15,14 @@ use super::{
     PrimaryKey, Table, UniqueConstraint, View,
 };
 
-fn quote_ident(ident: &str) -> String {
-    format!("`{}`", ident.replace('`', "``"))
+/// `` `a`, `b` ``
+fn quoted_columns<C: AsRef<str>>(columns: &[C]) -> String {
+    let columns = columns.iter().map(|column| quote_ident(column.as_ref()));
+    columns.collect::<Vec<_>>().join(", ")
 }
 
-/// Returns `true` when `expr` is fully wrapped in a single pair of balanced
-/// parentheses, e.g. `(a + b)` but not `(a) + (b)`.
-///
-/// This is a tolerant scanner (it does not understand string literals), which
-/// matches the tolerance level of the rest of this module.
-fn is_wrapped_in_parens(expr: &str) -> bool {
-    let bytes = expr.as_bytes();
-    if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
-        return false;
-    }
-    let mut depth = 0i32;
-    for (i, ch) in expr.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return i == expr.len() - 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+fn quote_ident(ident: &str) -> String {
+    format!("`{}`", ident.replace('`', "``"))
 }
 
 // =============================================================================
@@ -191,12 +172,7 @@ impl<'a> TableSql<'a> {
         if let Some(pk) = &self.primary_key
             && (pk.columns.len() > 1 || pk.name_explicit)
         {
-            let cols = pk
-                .columns
-                .iter()
-                .map(|c| quote_ident(c))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let cols = quoted_columns(&pk.columns);
             lines.push(format!(
                 "\tCONSTRAINT {} PRIMARY KEY({})",
                 quote_ident(pk.name()),
@@ -208,11 +184,7 @@ impl<'a> TableSql<'a> {
         // rendering each column with an inline PRIMARY KEY would be invalid SQL,
         // so emit a single table-level PRIMARY KEY clause instead.
         if self.primary_key.is_none() && flag_pk_columns.len() > 1 {
-            let cols = flag_pk_columns
-                .iter()
-                .map(|c| quote_ident(c))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let cols = quoted_columns(&flag_pk_columns);
             lines.push(format!("\tPRIMARY KEY({cols})"));
         }
 
@@ -227,12 +199,7 @@ impl<'a> TableSql<'a> {
             .iter()
             .filter(|u| u.columns.len() > 1 || u.name_explicit)
         {
-            let cols = unique
-                .columns
-                .iter()
-                .map(|c| quote_ident(c))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let cols = quoted_columns(&unique.columns);
             lines.push(format!(
                 "\tCONSTRAINT {} UNIQUE({})",
                 quote_ident(unique.name()),
@@ -372,12 +339,8 @@ impl Generated {
             GeneratedType::Stored => "STORED",
             GeneratedType::Virtual => "VIRTUAL",
         };
-        let expression = self.expression.trim();
-        if is_wrapped_in_parens(expression) {
-            format!(" GENERATED ALWAYS AS {expression} {gen_type}")
-        } else {
-            format!(" GENERATED ALWAYS AS ({expression}) {gen_type}")
-        }
+        let expression = parenthesize(Dialect::SQLite, &self.expression);
+        format!(" GENERATED ALWAYS AS {expression} {gen_type}")
     }
 }
 
@@ -386,44 +349,38 @@ impl Generated {
 // =============================================================================
 
 impl ForeignKey {
-    /// Renders `CONSTRAINT name FOREIGN KEY (...) REFERENCES table(...)`,
-    /// with `ON UPDATE` / `ON DELETE` unless they are `NO ACTION`.
+    /// Renders `CONSTRAINT name FOREIGN KEY (...)` with the
+    /// [reference](Self::to_reference_sql).
     #[must_use]
     pub fn to_constraint_sql(&self) -> String {
-        let from_cols = self
-            .columns
-            .iter()
-            .map(|c| quote_ident(c))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let to_cols = self
-            .columns_to
-            .iter()
-            .map(|c| quote_ident(c))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let mut sql = format!(
-            "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {}({})",
+        format!(
+            "CONSTRAINT {} FOREIGN KEY ({}) {}",
             quote_ident(self.name()),
-            from_cols,
+            quoted_columns(&self.columns),
+            self.to_reference_sql()
+        )
+    }
+
+    /// Renders `REFERENCES table(...)`, with `ON UPDATE` / `ON DELETE` unless
+    /// they are `NO ACTION`, and `DEFERRABLE INITIALLY DEFERRED` if it is.
+    #[must_use]
+    pub fn to_reference_sql(&self) -> String {
+        let mut sql = format!(
+            "REFERENCES {}({})",
             quote_ident(&self.table_to),
-            to_cols
+            quoted_columns(&self.columns_to)
         );
-
-        if let Some(on_update) = self.on_update.as_ref()
-            && on_update != "NO ACTION"
-        {
-            let _ = write!(sql, " ON UPDATE {on_update}");
+        for (event, action) in [
+            ("ON UPDATE", &self.on_update),
+            ("ON DELETE", &self.on_delete),
+        ] {
+            if let Some(action) = action.as_ref().filter(|action| *action != "NO ACTION") {
+                let _ = write!(sql, " {event} {action}");
+            }
         }
-
-        if let Some(on_delete) = self.on_delete.as_ref()
-            && on_delete != "NO ACTION"
-        {
-            let _ = write!(sql, " ON DELETE {on_delete}");
+        if self.initially_deferred {
+            sql.push_str(" DEFERRABLE INITIALLY DEFERRED");
         }
-
         sql
     }
 
@@ -559,12 +516,7 @@ impl PrimaryKey {
     /// Renders `CONSTRAINT name PRIMARY KEY(...)`.
     #[must_use]
     pub fn to_constraint_sql(&self) -> String {
-        let cols = self
-            .columns
-            .iter()
-            .map(|c| quote_ident(c))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let cols = quoted_columns(&self.columns);
 
         format!(
             "CONSTRAINT {} PRIMARY KEY({})",
@@ -582,12 +534,7 @@ impl UniqueConstraint {
     /// Renders `CONSTRAINT name UNIQUE(...)`.
     #[must_use]
     pub fn to_constraint_sql(&self) -> String {
-        let cols = self
-            .columns
-            .iter()
-            .map(|c| quote_ident(c))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let cols = quoted_columns(&self.columns);
 
         format!("CONSTRAINT {} UNIQUE({})", quote_ident(self.name()), cols)
     }

@@ -21,12 +21,27 @@ fn mysql_macros_ui() {
 // changes only rustc's path formatting for builder diagnostics. Run these
 // suites once on their native builder graphs; the relational suites run
 // separately with `query` enabled.
+//
+// CI runs every suite that has no `not(feature = "query")` gate with `query`
+// enabled, so record those snapshots with `query` enabled too.
 #[cfg(all(feature = "mysql", not(feature = "query")))]
 #[test]
 fn mysql_builder_ui() {
     must_pass("tests/ui/mysql_builder/pass/*.rs");
     must_fail("tests/ui/mysql_builder/fail/*.rs");
     must_fail("tests/ui/insert_select/mysql/fail/*.rs");
+}
+
+#[cfg(all(feature = "sqlite", not(feature = "query")))]
+#[test]
+fn sqlite_builder_ui() {
+    must_fail("tests/ui/sqlite_builder/fail/*.rs");
+}
+
+#[cfg(all(feature = "postgres", not(feature = "query")))]
+#[test]
+fn postgres_builder_ui() {
+    must_fail("tests/ui/postgres_builder/fail/*.rs");
 }
 
 #[cfg(feature = "mysql")]
@@ -219,6 +234,7 @@ fn sqlite_math_ext_ui() {
 #[cfg(feature = "rusqlite")]
 #[test]
 fn sqlite_macro_errors_ui() {
+    must_pass("tests/ui/sqlite_macro_errors/pass/*.rs");
     must_fail("tests/ui/sqlite_macro_errors/fail/*.rs");
 }
 
@@ -320,4 +336,24 @@ fn query_scope_postgres_ui() {
 fn query_scope_mysql_ui() {
     must_pass("tests/ui/query_scope_mysql/pass/*.rs");
     must_fail("tests/ui/query_scope_mysql/fail/*.rs");
+}
+
+#[cfg(feature = "rusqlite")]
+#[test]
+fn pragma_sqlite_ui() {
+    must_fail("tests/ui/pragma_sqlite/fail/*.rs");
+}
+
+#[cfg(feature = "postgres-sync")]
+#[test]
+fn setting_postgres_ui() {
+    must_fail("tests/ui/setting_postgres/fail/*.rs");
+}
+
+// With both drivers enabled there are two `Drizzle` types, and rustc prints
+// their full paths instead of the short name.
+#[cfg(all(feature = "mysql-async", not(feature = "mysql-sync")))]
+#[test]
+fn variable_mysql_ui() {
+    must_fail("tests/ui/variable_mysql/fail/*.rs");
 }

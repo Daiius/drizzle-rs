@@ -265,17 +265,27 @@ fn build_schema_maps<'a>(ddl: &'a PostgresDDL, warnings: &mut Vec<String>) -> Sc
     let mut table_uniques: HashMap<(String, String), Vec<&UniqueConstraint>> = HashMap::new();
     for unique in ddl.uniques.list() {
         let key = (unique.schema.to_string(), unique.table.to_string());
-        table_uniques.entry(key.clone()).or_default().push(unique);
+        // Either the column's `unique` or the table's `unique(..)`, never
+        // both: the two would declare the constraint twice. `unique` on a
+        // primary key column declares nothing, so that one needs the table's.
+        let in_primary_key = |column: &str| {
+            table_pks
+                .get(&key)
+                .is_some_and(|columns| columns.contains(column))
+        };
         if unique.columns.len() == 1
             && unique.name == default_unique_name(&unique.table, &unique.columns)
             && !unique.deferrable
             && !unique.initially_deferred
             && !unique.nulls_not_distinct
+            && !in_primary_key(&unique.columns[0])
         {
             single_unique_columns
-                .entry((unique.schema.to_string(), unique.table.to_string()))
+                .entry(key)
                 .or_default()
                 .insert(unique.columns[0].to_string());
+        } else {
+            table_uniques.entry(key).or_default().push(unique);
         }
     }
 
@@ -591,9 +601,7 @@ fn format_table_attrs(ctx: &TableGenContext<'_>) -> Vec<String> {
         attrs.push("rls".to_string());
     }
     for unique in ctx.unique_constraints {
-        if should_emit_table_unique(unique) {
-            attrs.push(format_table_unique_attr(unique, ctx.field_casing));
-        }
+        attrs.push(format_table_unique_attr(unique, ctx.field_casing));
     }
     for (idx, check) in ctx.check_constraints.iter().enumerate() {
         if check_column_target(check, ctx).is_none() {
@@ -670,14 +678,6 @@ fn format_table_fk_attr(fk: &ForeignKey, ctx: &TableGenContext<'_>) -> String {
         args.push("deferrable".to_string());
     }
     format!("foreign_key({})", args.join(", "))
-}
-
-fn should_emit_table_unique(unique: &UniqueConstraint) -> bool {
-    unique.columns.len() > 1
-        || unique.name_explicit
-        || unique.deferrable
-        || unique.initially_deferred
-        || unique.nulls_not_distinct
 }
 
 fn default_unique_name(table: &str, columns: &[impl AsRef<str>]) -> String {
@@ -908,7 +908,8 @@ fn generate_column_field(
 
     // Serial columns: drizzle-kit records the `serial` type; a database
     // reports the integer type with a default reading the column's own
-    // sequence. A default on a standalone sequence stays a default.
+    // sequence. A default on a standalone sequence stays a default, as does
+    // that of a column that can be NULL, which `serial` cannot.
     let serial_kind = serial_attr(&column.sql_type).or_else(|| {
         let default = column.default.as_deref()?;
         let owned = is_serial_expression(default, &column.schema)
@@ -916,7 +917,7 @@ fn generate_column_field(
                 ctx.standalone_sequences
                     .contains(&(column.schema.to_string(), sequence))
             });
-        if !owned || column.identity.is_some() {
+        if !owned || column.identity.is_some() || !(column.not_null || is_pk) {
             return None;
         }
         match column.sql_type.trim().to_ascii_lowercase().as_str() {
@@ -1180,7 +1181,7 @@ fn serial_attr(sql_type: &str) -> Option<&'static str> {
 
 /// Explains why a column's type cannot be kept by the generated field, or
 /// `None` when the field's Rust type (plus any `varchar(n)` / `char(n)` /
-/// `timestamp(p)` / `json` marker) produces the same SQL type.
+/// `numeric(p, s)` / `timestamp(p)` / `json` marker) produces the same SQL type.
 fn unsupported_type_note(column: &Column, date_time: DateTimeCrate) -> Option<String> {
     let normalized = super::collection::normalize_type_for_compare(&column.sql_type);
     let base = normalized.trim_end_matches("[]");
@@ -1227,6 +1228,7 @@ fn unsupported_type_note(column: &Column, date_time: DateTimeCrate) -> Option<St
             | "jsonb"
             | "inet"
             | "cidr"
+            | "numeric"
     ) || (matches!(base_name, "character varying" | "character")
         && physical_type_attr(column).is_some());
     if supported && has_unkept_precision(column) {
@@ -1246,10 +1248,18 @@ fn unsupported_type_note(column: &Column, date_time: DateTimeCrate) -> Option<St
 }
 
 /// The `#[column(...)]` SQL type marker that keeps the declared length or
-/// precision of a column: `VARCHAR(n)`, `CHAR(n)`, or, on a column that is
+/// precision of a column: `VARCHAR(n)`, `CHAR(n)`, `NUMERIC(p, s)`, or, on a column that is
 /// not an array, `TIMESTAMP(p)`, `TIMESTAMPTZ(p)` or `TIME(p)`.
 fn physical_type_attr(column: &Column) -> Option<String> {
     let normalized = super::collection::normalize_type_for_compare(&column.sql_type);
+    if let Some(args) = normalized
+        .trim_end_matches("[]")
+        .strip_prefix("numeric(")
+        .and_then(|args| args.strip_suffix(')'))
+    {
+        let (precision, scale) = args.split_once(',').unwrap_or((args, "0"));
+        return Some(format!("NUMERIC({precision}, {scale})"));
+    }
     let is_array = column.dimensions.is_some_and(|d| d > 0);
     for (prefix, qualifier, marker, min) in [
         ("character varying", "", "VARCHAR", 1),
@@ -1384,7 +1394,7 @@ fn format_default_value(default: &str, sql_type: &str) -> Option<String> {
         if matches!(base_type, "float4" | "float8" | "real" | "double precision") {
             return value.parse::<f64>().ok().map(|v| format!("{v:?}"));
         }
-        // `numeric` fields are generated as `String`.
+        // A string keeps every digit.
         if matches!(base_type, "numeric" | "decimal") {
             return value.parse::<f64>().is_ok().then(|| format!("\"{value}\""));
         }
@@ -1467,7 +1477,9 @@ fn rust_type(sql_type: &str, not_null: bool, date_time: DateTimeCrate) -> String
         s if s.eq_ignore_ascii_case("float8") || s.eq_ignore_ascii_case("double precision") => {
             "f64"
         }
-        s if s.eq_ignore_ascii_case("numeric") || s.eq_ignore_ascii_case("decimal") => "String", // Use String for precise decimals
+        s if s.eq_ignore_ascii_case("numeric") || s.eq_ignore_ascii_case("decimal") => {
+            "rust_decimal::Decimal"
+        }
 
         // Boolean
         s if s.eq_ignore_ascii_case("bool") || s.eq_ignore_ascii_case("boolean") => "bool",
@@ -1879,7 +1891,7 @@ mod tests {
             parsed.errors
         );
         let Snapshot::Postgres(snapshot) =
-            Snapshot::from_parse_result(&parsed, Dialect::PostgreSQL, None)
+            Snapshot::from_parse_result(&parsed, Dialect::PostgreSQL)
         else {
             panic!("expected generated PostgreSQL schema snapshot");
         };
@@ -1937,6 +1949,74 @@ mod tests {
             );
         }
         assert!(!generated.code.contains("TODO"), "{}", generated.code);
+        assert_round_trips(&ddl, &generated);
+    }
+
+    #[test]
+    fn introspected_unique_is_declared_once() {
+        let mut ddl = PostgresDDL::new();
+        ddl.schemas.push(Schema::new("public"));
+        ddl.tables.push(Table::new("public", "users"));
+        for name in ["id", "email", "phone", "tag"] {
+            ddl.columns
+                .push(Column::new("public", "users", name, "text").not_null());
+        }
+        let mut pk = PrimaryKey::from_strings(
+            "public".to_string(),
+            "users".to_string(),
+            "users_pkey".to_string(),
+            vec!["id".to_string()],
+        );
+        pk.name_explicit = true;
+        ddl.pks.push(pk);
+        for (name, column) in [
+            ("users_email_key", "email"),
+            ("phone_once", "phone"),
+            ("users_id_key", "id"),
+        ] {
+            let mut unique = UniqueConstraint::from_strings(
+                "public".to_string(),
+                "users".to_string(),
+                name.to_string(),
+                vec![column.to_string()],
+            );
+            // As introspection reports every constraint.
+            unique.name_explicit = true;
+            ddl.uniques.push(unique);
+        }
+        // A name of its own that introspection did not mark as such.
+        ddl.uniques.push(UniqueConstraint::from_strings(
+            "public".to_string(),
+            "users".to_string(),
+            "tag_once".to_string(),
+            vec!["tag".to_string()],
+        ));
+
+        let generated = generate_rust_schema(&ddl, &CodegenOptions::default());
+
+        assert!(
+            generated
+                .code
+                .contains("#[column(unique)]\n    email: String,"),
+            "{}",
+            generated.code
+        );
+        assert!(
+            !generated.code.contains("columns(email)"),
+            "{}",
+            generated.code
+        );
+        for table_level in [
+            r#"unique(columns(phone), name = "phone_once")"#,
+            r#"unique(columns(id), name = "users_id_key")"#,
+            r#"unique(columns(tag), name = "tag_once")"#,
+        ] {
+            assert!(
+                generated.code.contains(table_level),
+                "missing `{table_level}`:\n{}",
+                generated.code
+            );
+        }
         assert_round_trips(&ddl, &generated);
     }
 

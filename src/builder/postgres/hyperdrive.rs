@@ -21,7 +21,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! drizzle = { version = "0.2", features = ["hyperdrive", "uuid"] }
+//! drizzle = { version = "0.6", features = ["hyperdrive", "uuid"] }
 //! worker = "0.8"
 //! ```
 //!
@@ -94,7 +94,7 @@
 //! database's direct connection string) — a Worker invocation is short-lived
 //! and many run concurrently. When the Worker must migrate itself,
 //! [`Drizzle::migrate`](crate::postgres::tokio::Drizzle::migrate) works
-//! unchanged: it takes the same `pg_advisory_lock`, so concurrent invocations
+//! unchanged: it takes the same advisory lock, so concurrent invocations
 //! serialize rather than race, and
 //! [`migrate_with_repair`](crate::postgres::tokio::Drizzle::migrate_with_repair)
 //! reconciles a migration interrupted by a Worker eviction.

@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use crate::commands::overrides::ResolvedConnection;
-#[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
+#[cfg(feature = "tokio-postgres")]
 use crate::config::PostgresCreds;
 use crate::config::{Credentials, DateTimeCrate, Dialect, Driver, Extension, IntrospectCasing};
 use crate::error::CliError;
@@ -59,7 +59,6 @@ pub struct MigrationPlan {
     feature = "rusqlite",
     feature = "libsql",
     feature = "turso",
-    feature = "postgres-sync",
     feature = "tokio-postgres",
     feature = "mysql-sync",
     feature = "mysql-async",
@@ -79,7 +78,6 @@ pub(crate) enum TrackingState {
     feature = "rusqlite",
     feature = "libsql",
     feature = "turso",
-    feature = "postgres-sync",
     feature = "tokio-postgres",
     feature = "mysql-sync",
     feature = "mysql-async",
@@ -111,7 +109,6 @@ fn sqlite_database_exists(path: &str) -> bool {
     feature = "rusqlite",
     feature = "libsql",
     feature = "turso",
-    feature = "postgres-sync",
     feature = "tokio-postgres",
     feature = "mysql-sync",
     feature = "mysql-async",
@@ -158,6 +155,154 @@ fn connection_driver_mismatch(connection: &ResolvedConnection) -> CliError {
         "driver '{}' cannot use the resolved {} credentials",
         connection.driver, connection.dialect
     ))
+}
+
+/// The driver a command runs on, with the credentials to reach it.
+///
+/// [`resolve`](Self::resolve) is the only place that checks credentials
+/// against the configured driver and the compiled features.
+enum Backend<'a> {
+    #[cfg(feature = "rusqlite")]
+    Rusqlite(&'a str),
+    #[cfg(any(feature = "libsql", feature = "turso"))]
+    Libsql(LibsqlTarget<'a>),
+    /// Both `postgres-sync` and `tokio-postgres`: the CLI drives
+    /// `tokio-postgres` for either, which is what `postgres` itself wraps.
+    #[cfg(feature = "tokio-postgres")]
+    Postgres(&'a PostgresCreds),
+    MySQL(&'a crate::config::MySQLCreds),
+    #[cfg(feature = "d1-http")]
+    D1 {
+        account_id: &'a str,
+        database_id: &'a str,
+        token: &'a str,
+    },
+    AwsDataApi,
+}
+
+impl<'a> Backend<'a> {
+    fn resolve(connection: &'a ResolvedConnection) -> Result<Self, CliError> {
+        #[cfg(not(all(
+            feature = "rusqlite",
+            feature = "libsql",
+            feature = "turso",
+            feature = "tokio-postgres",
+            feature = "d1-http"
+        )))]
+        let missing = |dialect| {
+            Err(CliError::MissingDriver {
+                dialect,
+                feature: connection.driver.as_str(),
+            })
+        };
+        match (&connection.credentials, connection.driver) {
+            #[cfg(feature = "rusqlite")]
+            (Credentials::Sqlite { path }, Driver::Rusqlite) => Ok(Self::Rusqlite(path)),
+            #[cfg(not(feature = "rusqlite"))]
+            (Credentials::Sqlite { .. }, Driver::Rusqlite) => missing("SQLite"),
+
+            #[cfg(feature = "libsql")]
+            (Credentials::Turso { url, .. }, Driver::Libsql) => {
+                Ok(Self::Libsql(LibsqlTarget::Local(url)))
+            }
+            #[cfg(not(feature = "libsql"))]
+            (Credentials::Turso { .. }, Driver::Libsql) => missing("LibSQL (local)"),
+
+            #[cfg(feature = "turso")]
+            (Credentials::Turso { url, auth_token }, Driver::Turso) => {
+                Ok(Self::Libsql(LibsqlTarget::Remote {
+                    url,
+                    auth_token: auth_token.as_deref().unwrap_or(""),
+                }))
+            }
+            #[cfg(not(feature = "turso"))]
+            (Credentials::Turso { .. }, Driver::Turso) => missing("Turso (remote)"),
+
+            #[cfg(feature = "tokio-postgres")]
+            (Credentials::Postgres(creds), Driver::PostgresSync | Driver::TokioPostgres) => {
+                Ok(Self::Postgres(creds))
+            }
+            #[cfg(not(feature = "tokio-postgres"))]
+            (Credentials::Postgres(_), Driver::PostgresSync | Driver::TokioPostgres) => {
+                missing("PostgreSQL")
+            }
+
+            (Credentials::MySQL(creds), _) => Ok(Self::MySQL(creds)),
+
+            #[cfg(feature = "d1-http")]
+            (
+                Credentials::D1 {
+                    account_id,
+                    database_id,
+                    token,
+                },
+                Driver::D1Http,
+            ) => Ok(Self::D1 {
+                account_id,
+                database_id,
+                token,
+            }),
+            #[cfg(not(feature = "d1-http"))]
+            (Credentials::D1 { .. }, Driver::D1Http) => missing("Cloudflare D1 (HTTP)"),
+
+            (Credentials::AwsDataApi { .. }, _) => Ok(Self::AwsDataApi),
+            _ => Err(connection_driver_mismatch(connection)),
+        }
+    }
+}
+
+/// A database the `libsql` client opens: a local file or a remote Turso URL.
+#[cfg(any(feature = "libsql", feature = "turso"))]
+#[derive(Clone, Copy)]
+enum LibsqlTarget<'a> {
+    #[cfg(feature = "libsql")]
+    Local(&'a str),
+    #[cfg(feature = "turso")]
+    Remote { url: &'a str, auth_token: &'a str },
+}
+
+#[cfg(any(feature = "libsql", feature = "turso"))]
+impl LibsqlTarget<'_> {
+    /// How the introspected schema's module doc names the database.
+    fn source(self) -> String {
+        match self {
+            #[cfg(feature = "libsql")]
+            Self::Local(path) => path.to_string(),
+            #[cfg(feature = "turso")]
+            Self::Remote { url, .. } => format!("Turso: {url}"),
+        }
+    }
+}
+
+#[cfg(any(feature = "libsql", feature = "turso"))]
+async fn connect_libsql(target: LibsqlTarget<'_>) -> Result<libsql::Connection, CliError> {
+    let db = match target {
+        #[cfg(feature = "libsql")]
+        LibsqlTarget::Local(path) => libsql::Builder::new_local(path).build().await.map_err(|e| {
+            CliError::ConnectionError(format!("Failed to open LibSQL database '{path}': {e}"))
+        }),
+        #[cfg(feature = "turso")]
+        LibsqlTarget::Remote { url, auth_token } => {
+            libsql::Builder::new_remote(url.to_string(), auth_token.to_string())
+                .build()
+                .await
+                .map_err(|e| {
+                    CliError::ConnectionError(format!("Failed to connect to Turso '{url}': {e}"))
+                })
+        }
+    }?;
+    db.connect()
+        .map_err(|e| CliError::ConnectionError(e.to_string()))
+}
+
+/// Runs one async driver call to completion on a current-thread runtime.
+#[cfg(any(feature = "libsql", feature = "turso", feature = "tokio-postgres"))]
+fn block_on<T>(work: impl Future<Output = Result<T, CliError>>) -> Result<T, CliError> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CliError::Other(format!("Failed to create async runtime: {e}")))?
+        .block_on(work)
 }
 
 impl SnapshotFilters {
@@ -380,103 +525,21 @@ pub fn plan_migrations(
         migrations_schema,
     )?;
 
-    match &connection.credentials {
+    match Backend::resolve(connection)? {
         #[cfg(feature = "rusqlite")]
-        Credentials::Sqlite { path } => inspect_sqlite_migrations(&set, path),
-
-        #[cfg(not(feature = "rusqlite"))]
-        Credentials::Sqlite { .. } => Err(CliError::MissingDriver {
-            dialect: "SQLite",
-            feature: "rusqlite",
-        }),
-
+        Backend::Rusqlite(path) => inspect_sqlite_migrations(&set, path),
         #[cfg(any(feature = "libsql", feature = "turso"))]
-        Credentials::Turso { url, auth_token } => {
-            if connection.driver == Driver::Libsql {
-                #[cfg(feature = "libsql")]
-                {
-                    inspect_libsql_local_migrations(&set, url)
-                }
-                #[cfg(not(feature = "libsql"))]
-                {
-                    Err(CliError::MissingDriver {
-                        dialect: "LibSQL (local)",
-                        feature: "libsql",
-                    })
-                }
-            } else if connection.driver == Driver::Turso {
-                #[cfg(feature = "turso")]
-                {
-                    inspect_turso_migrations(&set, url, auth_token.as_deref())
-                }
-                #[cfg(not(feature = "turso"))]
-                {
-                    let _ = auth_token;
-                    Err(CliError::MissingDriver {
-                        dialect: "Turso (remote)",
-                        feature: "turso",
-                    })
-                }
-            } else {
-                Err(connection_driver_mismatch(connection))
-            }
-        }
-
-        #[cfg(all(not(feature = "turso"), not(feature = "libsql")))]
-        Credentials::Turso { .. } => Err(CliError::MissingDriver {
-            dialect: "Turso",
-            feature: "turso or libsql",
-        }),
-
-        Credentials::Postgres(creds) => {
-            let _ = creds;
-            match connection.driver {
-                Driver::PostgresSync => {
-                    #[cfg(feature = "postgres-sync")]
-                    {
-                        inspect_postgres_sync_migrations(&set, creds)
-                    }
-                    #[cfg(not(feature = "postgres-sync"))]
-                    {
-                        Err(CliError::MissingDriver {
-                            dialect: "PostgreSQL",
-                            feature: "postgres-sync",
-                        })
-                    }
-                }
-                Driver::TokioPostgres => {
-                    #[cfg(feature = "tokio-postgres")]
-                    {
-                        inspect_postgres_async_migrations(&set, creds)
-                    }
-                    #[cfg(not(feature = "tokio-postgres"))]
-                    {
-                        Err(CliError::MissingDriver {
-                            dialect: "PostgreSQL",
-                            feature: "tokio-postgres",
-                        })
-                    }
-                }
-                _ => Err(connection_driver_mismatch(connection)),
-            }
-        }
-
-        Credentials::MySQL(creds) => mysql::plan_migrations(connection.driver, creds, &set),
-
+        Backend::Libsql(target) => block_on(inspect_libsql_migrations(&set, target)),
+        #[cfg(feature = "tokio-postgres")]
+        Backend::Postgres(creds) => block_on(inspect_postgres_migrations(&set, creds)),
+        Backend::MySQL(creds) => mysql::plan_migrations(connection.driver, creds, &set),
         #[cfg(feature = "d1-http")]
-        Credentials::D1 {
+        Backend::D1 {
             account_id,
             database_id,
             token,
         } => d1_http::inspect_migrations(&set, account_id, database_id, token),
-
-        #[cfg(not(feature = "d1-http"))]
-        Credentials::D1 { .. } => Err(CliError::MissingDriver {
-            dialect: "Cloudflare D1 (HTTP)",
-            feature: "d1-http",
-        }),
-
-        Credentials::AwsDataApi { .. } => Err(CliError::UnsupportedForDriver {
+        Backend::AwsDataApi => Err(CliError::UnsupportedForDriver {
             operation: "Migration planning against AWS Data API",
             driver: "aws-data-api",
             hint: "AWS RDS Data API schema ops are not yet wired into this CLI. For now, \
@@ -514,103 +577,21 @@ pub fn run_migrations(
         migrations_schema,
     )?;
 
-    match &connection.credentials {
+    match Backend::resolve(connection)? {
         #[cfg(feature = "rusqlite")]
-        Credentials::Sqlite { path } => run_sqlite_migrations(&set, path, repair),
-
-        #[cfg(not(feature = "rusqlite"))]
-        Credentials::Sqlite { .. } => Err(CliError::MissingDriver {
-            dialect: "SQLite",
-            feature: "rusqlite",
-        }),
-
+        Backend::Rusqlite(path) => run_sqlite_migrations(&set, path, repair),
         #[cfg(any(feature = "libsql", feature = "turso"))]
-        Credentials::Turso { url, auth_token } => {
-            if connection.driver == Driver::Libsql {
-                #[cfg(feature = "libsql")]
-                {
-                    run_libsql_local_migrations(&set, url, repair)
-                }
-                #[cfg(not(feature = "libsql"))]
-                {
-                    Err(CliError::MissingDriver {
-                        dialect: "LibSQL (local)",
-                        feature: "libsql",
-                    })
-                }
-            } else if connection.driver == Driver::Turso {
-                #[cfg(feature = "turso")]
-                {
-                    run_turso_migrations(&set, url, auth_token.as_deref(), repair)
-                }
-                #[cfg(not(feature = "turso"))]
-                {
-                    let _ = auth_token;
-                    Err(CliError::MissingDriver {
-                        dialect: "Turso (remote)",
-                        feature: "turso",
-                    })
-                }
-            } else {
-                Err(connection_driver_mismatch(connection))
-            }
-        }
-
-        #[cfg(all(not(feature = "turso"), not(feature = "libsql")))]
-        Credentials::Turso { .. } => Err(CliError::MissingDriver {
-            dialect: "Turso",
-            feature: "turso or libsql",
-        }),
-
-        Credentials::Postgres(creds) => {
-            let _ = creds;
-            match connection.driver {
-                Driver::PostgresSync => {
-                    #[cfg(feature = "postgres-sync")]
-                    {
-                        run_postgres_sync_migrations(&set, creds, repair)
-                    }
-                    #[cfg(not(feature = "postgres-sync"))]
-                    {
-                        Err(CliError::MissingDriver {
-                            dialect: "PostgreSQL",
-                            feature: "postgres-sync",
-                        })
-                    }
-                }
-                Driver::TokioPostgres => {
-                    #[cfg(feature = "tokio-postgres")]
-                    {
-                        run_postgres_async_migrations(&set, creds, repair)
-                    }
-                    #[cfg(not(feature = "tokio-postgres"))]
-                    {
-                        Err(CliError::MissingDriver {
-                            dialect: "PostgreSQL",
-                            feature: "tokio-postgres",
-                        })
-                    }
-                }
-                _ => Err(connection_driver_mismatch(connection)),
-            }
-        }
-
-        Credentials::MySQL(creds) => mysql::run_migrations(connection.driver, creds, &set, repair),
-
+        Backend::Libsql(target) => block_on(run_libsql_migrations(&set, target, repair)),
+        #[cfg(feature = "tokio-postgres")]
+        Backend::Postgres(creds) => block_on(run_postgres_migrations(&set, creds, repair)),
+        Backend::MySQL(creds) => mysql::run_migrations(connection.driver, creds, &set, repair),
         #[cfg(feature = "d1-http")]
-        Credentials::D1 {
+        Backend::D1 {
             account_id,
             database_id,
             token,
         } => d1_http::run_migrations(&set, account_id, database_id, token, repair),
-
-        #[cfg(not(feature = "d1-http"))]
-        Credentials::D1 { .. } => Err(CliError::MissingDriver {
-            dialect: "Cloudflare D1 (HTTP)",
-            feature: "d1-http",
-        }),
-
-        Credentials::AwsDataApi { .. } => Err(CliError::UnsupportedForDriver {
+        Backend::AwsDataApi => Err(CliError::UnsupportedForDriver {
             operation: "Running migrations against AWS Data API",
             driver: "aws-data-api",
             hint: "AWS RDS Data API migrations are not yet wired into this CLI. Run the \
@@ -666,7 +647,6 @@ fn migration_tracking(
     feature = "rusqlite",
     feature = "libsql",
     feature = "turso",
-    feature = "postgres-sync",
     feature = "tokio-postgres",
     feature = "mysql-sync",
     feature = "mysql-async",
@@ -716,7 +696,6 @@ pub(crate) fn build_migration_plan(
     feature = "rusqlite",
     feature = "libsql",
     feature = "turso",
-    feature = "postgres-sync",
     feature = "tokio-postgres",
     feature = "mysql-sync",
     feature = "mysql-async",
@@ -803,7 +782,6 @@ fn escape_sql_literal(value: &str) -> String {
     feature = "rusqlite",
     feature = "libsql",
     feature = "turso",
-    feature = "postgres-sync",
     feature = "tokio-postgres",
 ))]
 fn migrator_cli_error(error: drizzle_migrations::MigratorError) -> CliError {
@@ -816,7 +794,6 @@ fn migrator_cli_error(error: drizzle_migrations::MigratorError) -> CliError {
     feature = "rusqlite",
     feature = "libsql",
     feature = "turso",
-    feature = "postgres-sync",
     feature = "tokio-postgres",
 ))]
 fn dirty_migrations_to_repair<'a>(
@@ -956,8 +933,7 @@ fn repair_dirty_migrations_sqlite(
     let mut repaired = Vec::new();
     for migration in migrations {
         let catalog = introspect_catalog_sqlite(conn)?;
-        let plan =
-            drizzle_migrations::repair::plan(drizzle_types::Dialect::SQLite, migration, &catalog);
+        let plan = drizzle_migrations::repair::plan(migration, &catalog);
         for statement in plan
             .into_executable(&table_ident)
             .map_err(migrator_cli_error)?
@@ -1026,8 +1002,7 @@ async fn repair_dirty_migrations_libsql(
     let mut repaired = Vec::new();
     for migration in migrations {
         let catalog = introspect_catalog_libsql(conn).await?;
-        let plan =
-            drizzle_migrations::repair::plan(drizzle_types::Dialect::SQLite, migration, &catalog);
+        let plan = drizzle_migrations::repair::plan(migration, &catalog);
         for statement in plan
             .into_executable(&table_ident)
             .map_err(migrator_cli_error)?
@@ -1044,178 +1019,23 @@ async fn repair_dirty_migrations_libsql(
     Ok(repaired)
 }
 
-#[cfg(feature = "postgres-sync")]
-fn introspect_catalog_postgres_sync(
-    client: &mut postgres::Client,
-) -> Result<drizzle_migrations::repair::Catalog, CliError> {
-    use drizzle_migrations::repair::postgres as pg;
-
-    let err = |e: postgres::Error| CliError::MigrationError(e.to_string());
-    let two =
-        |client: &mut postgres::Client, sql: &str| -> Result<Vec<(String, String)>, CliError> {
-            Ok(client
-                .query(sql, &[])
-                .map_err(err)?
-                .iter()
-                .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
-                .collect())
-        };
-    let three = |client: &mut postgres::Client,
-                 sql: &str|
-     -> Result<Vec<(String, String, String)>, CliError> {
-        Ok(client
-            .query(sql, &[])
-            .map_err(err)?
-            .iter()
-            .map(|row| {
-                (
-                    row.get::<_, String>(0),
-                    row.get::<_, String>(1),
-                    row.get::<_, String>(2),
-                )
-            })
-            .collect())
-    };
-
-    let indexes = client
-        .query(pg::INDEXES_QUERY, &[])
-        .map_err(err)?
-        .iter()
-        .map(|row| {
-            (
-                row.get::<_, String>(0),
-                row.get::<_, String>(1),
-                row.get::<_, bool>(2),
-            )
-        })
-        .collect::<Vec<_>>();
-
-    let tables = two(client, pg::TABLES_QUERY)?;
-    let columns = three(client, pg::COLUMNS_QUERY)?;
-    let views = two(client, pg::VIEWS_QUERY)?;
-    let index_columns = three(client, pg::INDEX_COLUMNS_QUERY)?;
-    let enums = three(client, pg::ENUMS_QUERY)?;
-
-    Ok(pg::catalog(
-        &tables,
-        &columns,
-        &views,
-        &indexes,
-        &index_columns,
-        &enums,
-    ))
-}
-
-#[cfg(feature = "postgres-sync")]
-fn repair_dirty_migrations_postgres_sync(
-    client: &mut postgres::Client,
-    set: &Migrations,
-    repair: bool,
-) -> Result<Vec<String>, CliError> {
-    let dirty = client
-        .query(&set.dirty_names_sql(), &[])
-        .map_err(|e| CliError::MigrationError(e.to_string()))?
-        .iter()
-        .map(|row| row.try_get::<_, String>(0))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| CliError::MigrationError(e.to_string()))?;
-
-    let table_ident = set.table_ident_sql();
-    let to_repair = dirty_migrations_to_repair(set, &dirty, repair)?
-        .into_iter()
-        .cloned()
-        .collect::<Vec<_>>();
-
-    let mut repaired = Vec::new();
-    for migration in &to_repair {
-        let catalog = introspect_catalog_postgres_sync(client)?;
-        let plan = drizzle_migrations::repair::plan(
-            drizzle_types::Dialect::PostgreSQL,
-            migration,
-            &catalog,
-        );
-        for statement in plan
-            .into_executable(&table_ident)
-            .map_err(migrator_cli_error)?
-        {
-            client
-                .execute(statement.as_str(), &[])
-                .map_err(|e| CliError::MigrationError(format!("Repair statement failed: {e}")))?;
-        }
-        client
-            .execute(&set.record_migration_finished_sql(migration), &[])
-            .map_err(|e| CliError::MigrationError(e.to_string()))?;
-        repaired.push(migration.tag().to_string());
-    }
-    Ok(repaired)
-}
-
 #[cfg(feature = "tokio-postgres")]
 async fn introspect_catalog_postgres_async(
     client: &tokio_postgres::Client,
 ) -> Result<drizzle_migrations::repair::Catalog, CliError> {
-    use drizzle_migrations::repair::postgres as pg;
+    use drizzle_migrations::{postgres::catalog, repair::postgres};
 
-    async fn two(
-        client: &tokio_postgres::Client,
-        sql: &str,
-    ) -> Result<Vec<(String, String)>, CliError> {
-        Ok(client
-            .query(sql, &[])
+    let mut live = postgres::CatalogRows::default();
+    for query in &catalog::REPAIR_QUERIES {
+        let rows = client
+            .query(query.sql, &[])
             .await
-            .map_err(|e| CliError::MigrationError(e.to_string()))?
-            .iter()
-            .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
-            .collect())
+            .map_err(|e| CliError::MigrationError(e.to_string()))?;
+        query
+            .read(&rows, &mut live)
+            .map_err(|e| CliError::MigrationError(e.to_string()))?;
     }
-
-    async fn three(
-        client: &tokio_postgres::Client,
-        sql: &str,
-    ) -> Result<Vec<(String, String, String)>, CliError> {
-        Ok(client
-            .query(sql, &[])
-            .await
-            .map_err(|e| CliError::MigrationError(e.to_string()))?
-            .iter()
-            .map(|row| {
-                (
-                    row.get::<_, String>(0),
-                    row.get::<_, String>(1),
-                    row.get::<_, String>(2),
-                )
-            })
-            .collect())
-    }
-
-    let indexes = client
-        .query(pg::INDEXES_QUERY, &[])
-        .await
-        .map_err(|e| CliError::MigrationError(e.to_string()))?
-        .iter()
-        .map(|row| {
-            (
-                row.get::<_, String>(0),
-                row.get::<_, String>(1),
-                row.get::<_, bool>(2),
-            )
-        })
-        .collect::<Vec<_>>();
-
-    let tables = two(client, pg::TABLES_QUERY).await?;
-    let columns = three(client, pg::COLUMNS_QUERY).await?;
-    let views = two(client, pg::VIEWS_QUERY).await?;
-    let index_columns = three(client, pg::INDEX_COLUMNS_QUERY).await?;
-    let enums = three(client, pg::ENUMS_QUERY).await?;
-
-    Ok(pg::catalog(
-        &tables,
-        &columns,
-        &views,
-        &indexes,
-        &index_columns,
-        &enums,
-    ))
+    Ok(postgres::catalog(&live))
 }
 
 #[cfg(feature = "tokio-postgres")]
@@ -1242,11 +1062,7 @@ async fn repair_dirty_migrations_postgres_async(
     let mut repaired = Vec::new();
     for migration in &to_repair {
         let catalog = introspect_catalog_postgres_async(client).await?;
-        let plan = drizzle_migrations::repair::plan(
-            drizzle_types::Dialect::PostgreSQL,
-            migration,
-            &catalog,
-        );
+        let plan = drizzle_migrations::repair::plan(migration, &catalog);
         for statement in plan
             .into_executable(&table_ident)
             .map_err(migrator_cli_error)?
@@ -1484,115 +1300,8 @@ async fn ensure_sqlite_tracking_table_libsql(
     Ok(())
 }
 
-/// Reads the tracking table's state without changing it.
-#[cfg(feature = "postgres-sync")]
-fn read_postgres_tracking_state_sync(
-    client: &mut postgres::Client,
-    set: &Migrations,
-) -> Result<TrackingState, CliError> {
-    let schema = set.schema_name().unwrap_or("public");
-    let rows = client
-        .query(
-            "SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2",
-            &[&schema, &set.table_name()],
-        )
-        .map_err(|e| CliError::MigrationError(e.to_string()))?;
-    let columns = rows
-        .iter()
-        .map(|row| row.try_get::<_, String>(0))
-        .collect::<Result<Vec<_>, postgres::Error>>()
-        .map_err(|e| CliError::MigrationError(e.to_string()))?;
-    if columns.is_empty() {
-        return Ok(TrackingState::Missing);
-    }
-    // Both columns, checked separately: an interrupted pre-transactional
-    // upgrade could leave `name` without `applied_at`.
-    if has_current_tracking_columns(&columns) {
-        return Ok(TrackingState::Current);
-    }
-
-    let rows = client
-        .query(
-            &format!(
-                "SELECT id::bigint, hash, created_at FROM {} ORDER BY id ASC",
-                set.table_ident_sql()
-            ),
-            &[],
-        )
-        .map_err(|e| CliError::MigrationError(e.to_string()))?;
-    let applied = rows
-        .iter()
-        .map(|row| {
-            Ok(drizzle_migrations::AppliedMigrationMetadata {
-                id: row.try_get::<_, Option<i64>>(0)?,
-                hash: row.try_get::<_, String>(1)?,
-                created_at: row.try_get::<_, i64>(2)?,
-            })
-        })
-        .collect::<Result<Vec<_>, postgres::Error>>()
-        .map_err(|e| CliError::MigrationError(e.to_string()))?;
-    Ok(TrackingState::Legacy(applied))
-}
-
-#[cfg(feature = "postgres-sync")]
-fn ensure_postgres_tracking_table_sync(
-    client: &mut postgres::Client,
-    set: &Migrations,
-) -> Result<(), CliError> {
-    client
-        .execute(&set.create_table_sql(), &[])
-        .map_err(|e| CliError::MigrationError(format!("Failed to create migrations table: {e}")))?;
-
-    let TrackingState::Legacy(applied) = read_postgres_tracking_state_sync(client, set)? else {
-        return Ok(());
-    };
-
-    let matched = drizzle_migrations::match_applied_migration_metadata(set.all(), &applied)
-        .map_err(|e| CliError::MigrationError(e.to_string()))?;
-    let (has_name, has_applied_at) = postgres_tracking_columns_sync(client, set)?;
-
-    // One simple-query batch is one implicit transaction: the column
-    // additions and backfills land together or not at all.
-    client
-        .batch_execute(
-            &set.tracking_upgrade_sql(has_name, has_applied_at, &matched)
-                .join(";\n"),
-        )
-        .map_err(|e| {
-            CliError::MigrationError(format!(
-                "Failed to upgrade the migrations table: {}",
-                postgres_error_text(&e)
-            ))
-        })?;
-
-    Ok(())
-}
-
-/// Whether the tracking table has the `name` and `applied_at` columns.
-#[cfg(feature = "postgres-sync")]
-fn postgres_tracking_columns_sync(
-    client: &mut postgres::Client,
-    set: &Migrations,
-) -> Result<(bool, bool), CliError> {
-    let schema = set.schema_name().unwrap_or("public");
-    let columns = client
-        .query(
-            "SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2",
-            &[&schema, &set.table_name()],
-        )
-        .map_err(|e| CliError::MigrationError(e.to_string()))?
-        .iter()
-        .map(|row| row.try_get::<_, String>(0))
-        .collect::<Result<Vec<_>, postgres::Error>>()
-        .map_err(|e| CliError::MigrationError(e.to_string()))?;
-    Ok((
-        columns.iter().any(|column| column == "name"),
-        columns.iter().any(|column| column == "applied_at"),
-    ))
-}
-
 /// `true` when a tracking table already has both v1 columns.
-#[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
+#[cfg(feature = "tokio-postgres")]
 fn has_current_tracking_columns(columns: &[String]) -> bool {
     columns.iter().any(|column| column == "name")
         && columns.iter().any(|column| column == "applied_at")
@@ -1600,7 +1309,7 @@ fn has_current_tracking_columns(columns: &[String]) -> bool {
 
 /// A PostgreSQL error with the server's message: the client error alone
 /// only displays `db error`.
-#[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
+#[cfg(feature = "tokio-postgres")]
 fn postgres_error_text(error: &(dyn std::error::Error + 'static)) -> String {
     match error.source() {
         Some(source) => format!("{error}: {source}"),
@@ -1610,7 +1319,7 @@ fn postgres_error_text(error: &(dyn std::error::Error + 'static)) -> String {
 
 /// Error for a failed migration statement, naming the migration, the
 /// statement, and the server's message.
-#[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
+#[cfg(feature = "tokio-postgres")]
 fn migration_statement_error(
     migration: &drizzle_migrations::Migration,
     statement: &str,
@@ -1790,12 +1499,12 @@ fn count_data_loss(
     })
 }
 
-#[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
+#[cfg(feature = "tokio-postgres")]
 fn is_postgres_concurrent_index_statement(sql: &str) -> bool {
     drizzle_migrations::is_postgres_concurrent_index_statement(sql)
 }
 
-#[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
+#[cfg(feature = "tokio-postgres")]
 fn has_postgres_concurrent_index(statements: &[String]) -> bool {
     statements
         .iter()
@@ -1839,123 +1548,26 @@ fn generate_push_sql(
         .map_err(|error| CliError::MigrationError(error.to_string()))
 }
 
+#[allow(unused_variables)] // params consumed inside feature-gated arms
 fn execute_statements(
     connection: &ResolvedConnection,
     statements: &[String],
 ) -> Result<(), CliError> {
-    // In some feature combinations (no drivers), the match arms that would use `statements`
-    // are compiled out. Touch it to avoid unused-parameter warnings.
-    let _ = statements;
-
-    match &connection.credentials {
+    match Backend::resolve(connection)? {
         #[cfg(feature = "rusqlite")]
-        Credentials::Sqlite { path } if connection.driver == Driver::Rusqlite => {
-            execute_sqlite_statements(path, statements)
-        }
-
-        #[cfg(feature = "rusqlite")]
-        Credentials::Sqlite { .. } => Err(connection_driver_mismatch(connection)),
-
-        #[cfg(not(feature = "rusqlite"))]
-        Credentials::Sqlite { .. } => Err(CliError::MissingDriver {
-            dialect: "SQLite",
-            feature: "rusqlite",
-        }),
-
+        Backend::Rusqlite(path) => execute_sqlite_statements(path, statements),
         #[cfg(any(feature = "libsql", feature = "turso"))]
-        Credentials::Turso { url, auth_token } => {
-            if connection.driver == Driver::Libsql {
-                #[cfg(feature = "libsql")]
-                {
-                    execute_libsql_local_statements(url, statements)
-                }
-                #[cfg(not(feature = "libsql"))]
-                {
-                    Err(CliError::MissingDriver {
-                        dialect: "LibSQL (local)",
-                        feature: "libsql",
-                    })
-                }
-            } else if connection.driver == Driver::Turso {
-                #[cfg(feature = "turso")]
-                {
-                    execute_turso_statements(url, auth_token.as_deref(), statements)
-                }
-                #[cfg(not(feature = "turso"))]
-                {
-                    let _ = auth_token;
-                    Err(CliError::MissingDriver {
-                        dialect: "Turso (remote)",
-                        feature: "turso",
-                    })
-                }
-            } else {
-                Err(connection_driver_mismatch(connection))
-            }
-        }
-
-        #[cfg(all(not(feature = "turso"), not(feature = "libsql")))]
-        Credentials::Turso { .. } => Err(CliError::MissingDriver {
-            dialect: "Turso",
-            feature: "turso or libsql",
-        }),
-
-        Credentials::Postgres(creds) => {
-            let _ = creds;
-            match connection.driver {
-                Driver::PostgresSync => {
-                    #[cfg(feature = "postgres-sync")]
-                    {
-                        execute_postgres_sync_statements(creds, statements)
-                    }
-                    #[cfg(not(feature = "postgres-sync"))]
-                    {
-                        Err(CliError::MissingDriver {
-                            dialect: "PostgreSQL",
-                            feature: "postgres-sync",
-                        })
-                    }
-                }
-                Driver::TokioPostgres => {
-                    #[cfg(feature = "tokio-postgres")]
-                    {
-                        execute_postgres_async_statements(creds, statements)
-                    }
-                    #[cfg(not(feature = "tokio-postgres"))]
-                    {
-                        Err(CliError::MissingDriver {
-                            dialect: "PostgreSQL",
-                            feature: "tokio-postgres",
-                        })
-                    }
-                }
-                _ => Err(connection_driver_mismatch(connection)),
-            }
-        }
-
-        Credentials::MySQL(creds) => {
-            mysql::execute_statements(connection.driver, creds, statements)
-        }
-
+        Backend::Libsql(target) => block_on(execute_libsql_statements(target, statements)),
+        #[cfg(feature = "tokio-postgres")]
+        Backend::Postgres(creds) => block_on(execute_postgres_statements(creds, statements)),
+        Backend::MySQL(creds) => mysql::execute_statements(connection.driver, creds, statements),
         #[cfg(feature = "d1-http")]
-        Credentials::D1 {
+        Backend::D1 {
             account_id,
             database_id,
             token,
-        } if connection.driver == Driver::D1Http => {
-            d1_http::execute_statements(account_id, database_id, token, statements)
-        }
-
-        #[cfg(feature = "d1-http")]
-        Credentials::D1 { .. } => Err(connection_driver_mismatch(connection)),
-
-        #[cfg(not(feature = "d1-http"))]
-        Credentials::D1 { .. } => Err(CliError::MissingDriver {
-            dialect: "Cloudflare D1 (HTTP)",
-            feature: "d1-http",
-        }),
-
-        Credentials::AwsDataApi { .. } => Err(CliError::UnsupportedForDriver {
+        } => d1_http::execute_statements(account_id, database_id, token, statements),
+        Backend::AwsDataApi => Err(CliError::UnsupportedForDriver {
             operation: "Direct SQL execution against AWS Data API",
             driver: "aws-data-api",
             hint: "Use `aws rds-data execute-statement --sql=\"...\"` with the matching \
@@ -1969,123 +1581,26 @@ fn execute_statements(
 /// [`DataLoss::count_sql`](drizzle_migrations::DataLoss::count_sql), and
 /// returns their values. `None` when the driver cannot run queries (AWS Data
 /// API).
+#[allow(unused_variables)] // params consumed inside feature-gated arms
 fn query_counts(
     connection: &ResolvedConnection,
     queries: &[String],
 ) -> Result<Option<Vec<i64>>, CliError> {
-    // In some feature combinations (no drivers), the match arms that would use `queries`
-    // are compiled out. Touch it to avoid unused-parameter warnings.
-    let _ = queries;
-
-    match &connection.credentials {
+    match Backend::resolve(connection)? {
         #[cfg(feature = "rusqlite")]
-        Credentials::Sqlite { path } if connection.driver == Driver::Rusqlite => {
-            query_sqlite_counts(path, queries).map(Some)
-        }
-
-        #[cfg(feature = "rusqlite")]
-        Credentials::Sqlite { .. } => Err(connection_driver_mismatch(connection)),
-
-        #[cfg(not(feature = "rusqlite"))]
-        Credentials::Sqlite { .. } => Err(CliError::MissingDriver {
-            dialect: "SQLite",
-            feature: "rusqlite",
-        }),
-
+        Backend::Rusqlite(path) => query_sqlite_counts(path, queries).map(Some),
         #[cfg(any(feature = "libsql", feature = "turso"))]
-        Credentials::Turso { url, auth_token } => {
-            if connection.driver == Driver::Libsql {
-                #[cfg(feature = "libsql")]
-                {
-                    query_libsql_local_counts(url, queries).map(Some)
-                }
-                #[cfg(not(feature = "libsql"))]
-                {
-                    Err(CliError::MissingDriver {
-                        dialect: "LibSQL (local)",
-                        feature: "libsql",
-                    })
-                }
-            } else if connection.driver == Driver::Turso {
-                #[cfg(feature = "turso")]
-                {
-                    query_turso_counts(url, auth_token.as_deref(), queries).map(Some)
-                }
-                #[cfg(not(feature = "turso"))]
-                {
-                    let _ = auth_token;
-                    Err(CliError::MissingDriver {
-                        dialect: "Turso (remote)",
-                        feature: "turso",
-                    })
-                }
-            } else {
-                Err(connection_driver_mismatch(connection))
-            }
-        }
-
-        #[cfg(all(not(feature = "turso"), not(feature = "libsql")))]
-        Credentials::Turso { .. } => Err(CliError::MissingDriver {
-            dialect: "Turso",
-            feature: "turso or libsql",
-        }),
-
-        Credentials::Postgres(creds) => {
-            let _ = creds;
-            match connection.driver {
-                Driver::PostgresSync => {
-                    #[cfg(feature = "postgres-sync")]
-                    {
-                        query_postgres_sync_counts(creds, queries).map(Some)
-                    }
-                    #[cfg(not(feature = "postgres-sync"))]
-                    {
-                        Err(CliError::MissingDriver {
-                            dialect: "PostgreSQL",
-                            feature: "postgres-sync",
-                        })
-                    }
-                }
-                Driver::TokioPostgres => {
-                    #[cfg(feature = "tokio-postgres")]
-                    {
-                        query_postgres_async_counts(creds, queries).map(Some)
-                    }
-                    #[cfg(not(feature = "tokio-postgres"))]
-                    {
-                        Err(CliError::MissingDriver {
-                            dialect: "PostgreSQL",
-                            feature: "tokio-postgres",
-                        })
-                    }
-                }
-                _ => Err(connection_driver_mismatch(connection)),
-            }
-        }
-
-        Credentials::MySQL(creds) => {
-            mysql::query_counts(connection.driver, creds, queries).map(Some)
-        }
-
+        Backend::Libsql(target) => block_on(query_libsql_counts(target, queries)).map(Some),
+        #[cfg(feature = "tokio-postgres")]
+        Backend::Postgres(creds) => block_on(query_postgres_counts(creds, queries)).map(Some),
+        Backend::MySQL(creds) => mysql::query_counts(connection.driver, creds, queries).map(Some),
         #[cfg(feature = "d1-http")]
-        Credentials::D1 {
+        Backend::D1 {
             account_id,
             database_id,
             token,
-        } if connection.driver == Driver::D1Http => {
-            d1_http::query_counts(account_id, database_id, token, queries).map(Some)
-        }
-
-        #[cfg(feature = "d1-http")]
-        Credentials::D1 { .. } => Err(connection_driver_mismatch(connection)),
-
-        #[cfg(not(feature = "d1-http"))]
-        Credentials::D1 { .. } => Err(CliError::MissingDriver {
-            dialect: "Cloudflare D1 (HTTP)",
-            feature: "d1-http",
-        }),
-
-        Credentials::AwsDataApi { .. } => Ok(None),
+        } => d1_http::query_counts(account_id, database_id, token, queries).map(Some),
+        Backend::AwsDataApi => Ok(None),
     }
 }
 
@@ -2097,13 +1612,9 @@ fn count_query_error(query: &str, error: impl std::fmt::Display) -> CliError {
     ))
 }
 
-/// Check if a Turso URL is a local libsql database
-#[allow(dead_code)]
-fn is_local_libsql(url: &str) -> bool {
-    url.starts_with("file:")
-        || url.starts_with("./")
-        || url.starts_with('/')
-        || !url.contains("://")
+/// Whether the URL of a Turso database is a local file.
+pub fn is_local_libsql(url: &str) -> bool {
+    url.starts_with("file:") || !url.contains("://")
 }
 
 // ============================================================================
@@ -2133,6 +1644,57 @@ fn query_sqlite_counts(path: &str, queries: &[String]) -> Result<Vec<i64>, CliEr
         .collect()
 }
 
+/// Runs a migration's statements in the open transaction, keeping the
+/// triggers its table rebuilds would lose. `failed` words the error of a
+/// statement.
+#[cfg(feature = "rusqlite")]
+fn run_statements_sqlite(
+    conn: &rusqlite::Connection,
+    execution: drizzle_migrations::SqliteMigrationExecution<'_>,
+    failed: impl Fn(&rusqlite::Error, &str) -> CliError,
+) -> Result<(), CliError> {
+    let guard = execution.trigger_guard();
+    let mut restores = Vec::new();
+    for (index, statement) in execution.statements().enumerate() {
+        if let Some(guard) = guard.as_ref().filter(|guard| guard.index() == index) {
+            let saved = guard.save(&live_triggers_sqlite(conn)?);
+            for statement in &saved.drops {
+                conn.execute(statement, [])
+                    .map_err(|error| failed(&error, statement))?;
+            }
+            restores = saved.restores;
+        }
+        if !statement.trim().is_empty() {
+            conn.execute(statement, [])
+                .map_err(|error| failed(&error, statement))?;
+        }
+    }
+    for statement in &restores {
+        conn.execute(statement, [])
+            .map_err(|error| failed(&error, statement))?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "rusqlite")]
+fn live_triggers_sqlite(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<drizzle_migrations::sqlite::triggers::LiveTrigger>, CliError> {
+    let error = |error: rusqlite::Error| CliError::MigrationError(error.to_string());
+    conn.prepare(drizzle_migrations::sqlite::triggers::TRIGGERS_QUERY)
+        .map_err(error)?
+        .query_map([], |row| {
+            Ok(drizzle_migrations::sqlite::triggers::LiveTrigger {
+                name: row.get(0)?,
+                table: row.get(1)?,
+                sql: row.get(2)?,
+            })
+        })
+        .map_err(error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(error)
+}
+
 #[cfg(feature = "rusqlite")]
 fn execute_sqlite_statements_on_connection(
     conn: &rusqlite::Connection,
@@ -2153,14 +1715,9 @@ fn execute_sqlite_statements_on_connection(
     let result = (|| -> Result<(), CliError> {
         conn.execute("BEGIN IMMEDIATE", [])
             .map_err(|error| CliError::MigrationError(error.to_string()))?;
-        for statement in execution
-            .statements()
-            .filter(|statement| !statement.trim().is_empty())
-        {
-            conn.execute(statement, []).map_err(|error| {
-                CliError::MigrationError(format!("Statement failed: {error}\n{statement}"))
-            })?;
-        }
+        run_statements_sqlite(conn, execution, |error, statement| {
+            CliError::MigrationError(format!("Statement failed: {error}\n{statement}"))
+        })?;
         if execution.suspends_foreign_keys() {
             verify_sqlite_foreign_keys_cli(conn)?;
         }
@@ -2237,17 +1794,12 @@ fn run_sqlite_migrations_on_connection(
 
         let mut applied = Vec::with_capacity(pending.len());
         for (migration, execution) in pending {
-            for statement in execution
-                .statements()
-                .filter(|statement| !statement.trim().is_empty())
-            {
-                conn.execute(statement, []).map_err(|error| {
-                    CliError::MigrationError(format!(
-                        "Migration '{}' failed: {error}",
-                        migration.hash()
-                    ))
-                })?;
-            }
+            run_statements_sqlite(conn, execution, |error, _| {
+                CliError::MigrationError(format!(
+                    "Migration '{}' failed: {error}",
+                    migration.hash()
+                ))
+            })?;
             conn.execute(&set.record_migration_sql(migration), [])
                 .map_err(|e| CliError::MigrationError(e.to_string()))?;
             applied.push(migration.hash().to_string());
@@ -2411,7 +1963,7 @@ fn query_applied_names_sqlite(
 // PostgreSQL (postgres - sync)
 // ============================================================================
 
-#[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
+#[cfg(feature = "tokio-postgres")]
 fn postgres_tls_connector(
     mode: crate::config::PostgresSslMode,
 ) -> Result<postgres_native_tls::MakeTlsConnector, CliError> {
@@ -2423,50 +1975,6 @@ fn postgres_tls_connector(
         .build()
         .map_err(|error| CliError::ConnectionError(error.to_string()))?;
     Ok(postgres_native_tls::MakeTlsConnector::new(connector))
-}
-
-#[cfg(feature = "postgres-sync")]
-fn connect_postgres_sync(creds: &PostgresCreds) -> Result<postgres::Client, CliError> {
-    let connection = creds
-        .connection_config()
-        .map_err(CliError::ConnectionError)?;
-    let config = match creds {
-        PostgresCreds::Url(url) => url
-            .parse::<postgres::Config>()
-            .map_err(|error| CliError::ConnectionError(error.to_string()))?,
-        PostgresCreds::Host {
-            host,
-            port,
-            user,
-            password,
-            database,
-            ..
-        } => {
-            let mut config = postgres::Config::new();
-            config
-                .host(host.as_ref())
-                .port(*port)
-                .dbname(database.as_ref());
-            if let Some(user) = user {
-                config.user(user.as_ref());
-            }
-            if let Some(password) = password {
-                config.password(password.as_bytes());
-            }
-            config.ssl_mode(connection.config.get_ssl_mode());
-            config
-        }
-    };
-    if connection.ssl == crate::config::PostgresSslMode::Disable {
-        config
-            .connect(postgres::NoTls)
-            .map_err(|error| CliError::ConnectionError(error.to_string()))
-    } else {
-        let connector = postgres_tls_connector(connection.ssl)?;
-        config
-            .connect(connector)
-            .map_err(|error| CliError::ConnectionError(error.to_string()))
-    }
 }
 
 #[cfg(feature = "tokio-postgres")]
@@ -2502,268 +2010,30 @@ async fn connect_postgres_async(creds: &PostgresCreds) -> Result<tokio_postgres:
     }
 }
 
-#[cfg(feature = "postgres-sync")]
-fn query_postgres_sync_counts(
-    creds: &PostgresCreds,
-    queries: &[String],
-) -> Result<Vec<i64>, CliError> {
-    let mut client = connect_postgres_sync(creds)?;
-    queries
-        .iter()
-        .map(|query| {
-            client
-                .query_one(query.as_str(), &[])
-                .and_then(|row| row.try_get::<_, i64>(0))
-                .map_err(|error| count_query_error(query, postgres_error_text(&error)))
-        })
-        .collect()
-}
-
-#[cfg(feature = "postgres-sync")]
-fn execute_postgres_sync_statements(
-    creds: &PostgresCreds,
-    statements: &[String],
-) -> Result<(), CliError> {
-    let mut client = connect_postgres_sync(creds)?;
-
-    if has_postgres_concurrent_index(statements) {
-        // CREATE/DROP INDEX CONCURRENTLY cannot run inside a transaction block.
-        for stmt in statements {
-            let s = stmt.trim();
-            if s.is_empty() {
-                continue;
-            }
-            client
-                .execute(s, &[])
-                .map_err(|e| CliError::MigrationError(format!("Statement failed: {e}\n{s}")))?;
-        }
-    } else {
-        let mut tx = client
-            .transaction()
-            .map_err(|e| CliError::MigrationError(e.to_string()))?;
-
-        for stmt in statements {
-            let s = stmt.trim();
-            if s.is_empty() {
-                continue;
-            }
-            tx.execute(s, &[])
-                .map_err(|e| CliError::MigrationError(format!("Statement failed: {e}\n{s}")))?;
-        }
-
-        tx.commit()
-            .map_err(|e| CliError::MigrationError(e.to_string()))?;
-    }
-
-    Ok(())
-}
-
-#[cfg(feature = "postgres-sync")]
-fn run_postgres_sync_migrations(
-    set: &Migrations,
-    creds: &PostgresCreds,
-    repair: bool,
-) -> Result<MigrationResult, CliError> {
-    let mut client = connect_postgres_sync(creds)?;
-
-    // Take the lock before creating the schema: concurrent first runs
-    // otherwise race on `CREATE SCHEMA/TABLE IF NOT EXISTS`.
-    let lock_key = set.postgres_advisory_lock_key();
-    client
-        .query_one("SELECT pg_advisory_lock($1)", &[&lock_key])
-        .map_err(|error| CliError::MigrationError(error.to_string()))?;
-    let result = run_postgres_sync_migrations_locked(&mut client, set, repair);
-    let unlock = client
-        .query_one("SELECT pg_advisory_unlock($1)", &[&lock_key])
-        .map_err(|error| CliError::MigrationError(error.to_string()));
-    match (result, unlock) {
-        (Ok(result), Ok(_)) => Ok(result),
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
-    }
-}
-
-#[cfg(feature = "postgres-sync")]
-fn run_postgres_sync_migrations_locked(
-    client: &mut postgres::Client,
-    set: &Migrations,
-    repair: bool,
-) -> Result<MigrationResult, CliError> {
-    if let Some(schema_sql) = set.create_schema_sql() {
-        client
-            .execute(&schema_sql, &[])
-            .map_err(|e| CliError::MigrationError(postgres_error_text(&e)))?;
-    }
-    ensure_postgres_tracking_table_sync(client, set)?;
-    let repaired = repair_dirty_migrations_postgres_sync(client, set, repair)?;
-    let rows = client
-        .query(&set.applied_names_sql(), &[])
-        .map_err(|error| CliError::MigrationError(error.to_string()))?;
-    let applied_names = rows
-        .iter()
-        .map(|row| row.try_get(0))
-        .collect::<Result<Vec<String>, _>>()
-        .map_err(|error| CliError::MigrationError(error.to_string()))?;
-    let pending: Vec<_> = set.pending(&applied_names).collect();
-    if pending.is_empty() {
-        return Ok(MigrationResult {
-            applied_count: 0,
-            applied_migrations: vec![],
-            repaired_migrations: repaired,
-        });
-    }
-
-    let mut applied = Vec::new();
-    if set.has_postgres_concurrent_index() {
-        // CREATE/DROP INDEX CONCURRENTLY cannot run in a transaction, so this
-        // path uses two-phase tracking: mark the migration dirty, run the
-        // statements autocommit, then stamp applied_at. A crash in between
-        // leaves a recoverable dirty row instead of an untracked partial
-        // schema.
-        for migration in &pending {
-            client
-                .execute(&set.record_migration_started_sql(migration), &[])
-                .map_err(|error| CliError::MigrationError(error.to_string()))?;
-
-            let mut executed = 0usize;
-            for statement in migration.statements() {
-                if statement.trim().is_empty() {
-                    continue;
-                }
-                if let Err(error) = client.batch_execute(statement) {
-                    // Nothing applied yet - drop the marker instead of
-                    // demanding a pointless repair.
-                    if executed == 0 {
-                        let _ = client.execute(&set.clear_migration_started_sql(migration), &[]);
-                    }
-                    return Err(migration_statement_error(migration, statement, &error));
-                }
-                executed += 1;
-            }
-
-            client
-                .execute(&set.record_migration_finished_sql(migration), &[])
-                .map_err(|error| CliError::MigrationError(error.to_string()))?;
-            applied.push(migration.hash().to_string());
-        }
-    } else {
-        let mut transaction = client
-            .transaction()
-            .map_err(|error| CliError::MigrationError(error.to_string()))?;
-        for migration in &pending {
-            for statement in migration.statements() {
-                if !statement.trim().is_empty() {
-                    // Simple-query protocol: a breakpoint chunk runs whole.
-                    transaction
-                        .batch_execute(statement)
-                        .map_err(|error| migration_statement_error(migration, statement, &error))?;
-                }
-            }
-            transaction
-                .execute(&set.record_migration_sql(migration), &[])
-                .map_err(|error| CliError::MigrationError(error.to_string()))?;
-            applied.push(migration.hash().to_string());
-        }
-        transaction
-            .commit()
-            .map_err(|error| CliError::MigrationError(error.to_string()))?;
-    }
-
-    Ok(MigrationResult {
-        applied_count: applied.len(),
-        applied_migrations: applied,
-        repaired_migrations: repaired,
-    })
-}
-
-#[cfg(feature = "postgres-sync")]
-fn inspect_postgres_sync_migrations(
-    set: &Migrations,
-    creds: &PostgresCreds,
-) -> Result<MigrationPlan, CliError> {
-    let mut client = connect_postgres_sync(creds)?;
-
-    // Read-only: no CREATE SCHEMA, no tracking table.
-    let applied = match read_postgres_tracking_state_sync(&mut client, set)? {
-        TrackingState::Missing => Vec::new(),
-        TrackingState::Legacy(rows) => legacy_applied_records(set, &rows)?,
-        TrackingState::Current => query_applied_records_postgres_sync(&mut client, set)?,
-    };
-    build_migration_plan(set, &applied)
-}
-
-#[cfg(feature = "postgres-sync")]
-fn query_applied_records_postgres_sync(
-    client: &mut postgres::Client,
-    set: &Migrations,
-) -> Result<Vec<AppliedMigrationRecord>, CliError> {
-    let rows = client
-        .query(&set.applied_records_sql(), &[])
-        .map_err(|error| CliError::MigrationError(error.to_string()))?;
-
-    let mut applied = Vec::new();
-    for row in rows {
-        let hash = row
-            .try_get::<_, Option<String>>(0)
-            .map_err(|error| CliError::MigrationError(error.to_string()))?;
-        let name = row
-            .try_get::<_, Option<String>>(1)
-            .map_err(|error| CliError::MigrationError(error.to_string()))?;
-        let dirty = row
-            .try_get::<_, bool>(2)
-            .map_err(|error| CliError::MigrationError(error.to_string()))?;
-        if let (Some(hash), Some(name)) = (hash, name) {
-            applied.push(AppliedMigrationRecord { hash, name, dirty });
-        }
-    }
-
-    Ok(applied)
-}
-
 // ============================================================================
 // PostgreSQL (tokio-postgres - async)
 // ============================================================================
 
 #[cfg(feature = "tokio-postgres")]
-fn query_postgres_async_counts(
+async fn query_postgres_counts(
     creds: &PostgresCreds,
     queries: &[String],
 ) -> Result<Vec<i64>, CliError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Other(format!("Failed to create async runtime: {}", e)))?;
-
-    rt.block_on(async {
-        let client = connect_postgres_async(creds).await?;
-        let mut counts = Vec::with_capacity(queries.len());
-        for query in queries {
-            let count = client
-                .query_one(query.as_str(), &[])
-                .await
-                .and_then(|row| row.try_get::<_, i64>(0))
-                .map_err(|error| count_query_error(query, postgres_error_text(&error)))?;
-            counts.push(count);
-        }
-        Ok(counts)
-    })
+    let client = connect_postgres_async(creds).await?;
+    let mut counts = Vec::with_capacity(queries.len());
+    for query in queries {
+        let count = client
+            .query_one(query.as_str(), &[])
+            .await
+            .and_then(|row| row.try_get::<_, i64>(0))
+            .map_err(|error| count_query_error(query, postgres_error_text(&error)))?;
+        counts.push(count);
+    }
+    Ok(counts)
 }
 
 #[cfg(feature = "tokio-postgres")]
-fn execute_postgres_async_statements(
-    creds: &PostgresCreds,
-    statements: &[String],
-) -> Result<(), CliError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Other(format!("Failed to create async runtime: {}", e)))?;
-
-    rt.block_on(execute_postgres_async_inner(creds, statements))
-}
-
-#[cfg(feature = "tokio-postgres")]
-async fn execute_postgres_async_inner(
+async fn execute_postgres_statements(
     creds: &PostgresCreds,
     statements: &[String],
 ) -> Result<(), CliError> {
@@ -2806,37 +2076,7 @@ async fn execute_postgres_async_inner(
 }
 
 #[cfg(feature = "tokio-postgres")]
-#[allow(dead_code)] // Used when postgres-sync is not enabled
-fn run_postgres_async_migrations(
-    set: &Migrations,
-    creds: &PostgresCreds,
-    repair: bool,
-) -> Result<MigrationResult, CliError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Other(format!("Failed to create async runtime: {e}")))?;
-
-    rt.block_on(run_postgres_async_inner(set, creds, repair))
-}
-
-#[cfg(feature = "tokio-postgres")]
-#[allow(dead_code)] // Used when postgres-sync is not enabled
-fn inspect_postgres_async_migrations(
-    set: &Migrations,
-    creds: &PostgresCreds,
-) -> Result<MigrationPlan, CliError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Other(format!("Failed to create async runtime: {e}")))?;
-
-    rt.block_on(inspect_postgres_async_inner(set, creds))
-}
-
-#[cfg(feature = "tokio-postgres")]
-#[allow(dead_code)]
-async fn inspect_postgres_async_inner(
+async fn inspect_postgres_migrations(
     set: &Migrations,
     creds: &PostgresCreds,
 ) -> Result<MigrationPlan, CliError> {
@@ -2881,8 +2121,7 @@ async fn query_applied_records_postgres_async(
 }
 
 #[cfg(feature = "tokio-postgres")]
-#[allow(dead_code)]
-async fn run_postgres_async_inner(
+async fn run_postgres_migrations(
     set: &Migrations,
     creds: &PostgresCreds,
     repair: bool,
@@ -2892,10 +2131,12 @@ async fn run_postgres_async_inner(
     // Take the lock before creating the schema: concurrent first runs
     // otherwise race on `CREATE SCHEMA/TABLE IF NOT EXISTS`.
     let lock_key = set.postgres_advisory_lock_key();
-    client
-        .query_one("SELECT pg_advisory_lock($1)", &[&lock_key])
+    while !client
+        .query_one(set.postgres_lock_sql(), &[&lock_key])
         .await
-        .map_err(|error| CliError::MigrationError(error.to_string()))?;
+        .and_then(|row| row.try_get::<_, bool>(0))
+        .map_err(|error| CliError::MigrationError(postgres_error_text(&error)))?
+    {}
     let result = run_postgres_async_migrations_locked(&mut client, set, repair).await;
     let unlock = client
         .query_one("SELECT pg_advisory_unlock($1)", &[&lock_key])
@@ -2940,108 +2181,102 @@ async fn run_postgres_async_migrations_locked(
         });
     }
 
-    let mut applied = Vec::new();
-    if set.has_postgres_concurrent_index() {
-        // CREATE/DROP INDEX CONCURRENTLY cannot run in a transaction, so this
-        // path uses two-phase tracking: mark the migration dirty, run the
-        // statements autocommit, then stamp applied_at. A crash in between
-        // leaves a recoverable dirty row instead of an untracked partial
-        // schema.
-        for migration in &pending {
-            client
-                .execute(&set.record_migration_started_sql(migration), &[])
-                .await
-                .map_err(|error| CliError::MigrationError(error.to_string()))?;
-
-            let mut executed = 0usize;
-            for statement in migration.statements() {
-                if statement.trim().is_empty() {
-                    continue;
-                }
-                if let Err(error) = client.batch_execute(statement).await {
-                    // Nothing applied yet - drop the marker instead of
-                    // demanding a pointless repair.
-                    if executed == 0 {
-                        let _ = client
-                            .execute(&set.clear_migration_started_sql(migration), &[])
-                            .await;
-                    }
-                    return Err(migration_statement_error(migration, statement, &error));
-                }
-                executed += 1;
+    let mut applied: Vec<&drizzle_migrations::Migration> = Vec::new();
+    for migration in &pending {
+        if let Err(error) = run_postgres_migration(client, set, migration).await {
+            if applied.is_empty() {
+                return Err(error);
             }
-
-            client
-                .execute(&set.record_migration_finished_sql(migration), &[])
-                .await
-                .map_err(|error| CliError::MigrationError(error.to_string()))?;
-            applied.push(migration.hash().to_string());
+            let kept: Vec<_> = applied.iter().map(|migration| migration.tag()).collect();
+            return Err(CliError::MigrationError(format!(
+                "{error}\n  applied before it: {}",
+                kept.join(", ")
+            )));
         }
-    } else {
-        let transaction = client
-            .transaction()
-            .await
-            .map_err(|error| CliError::MigrationError(error.to_string()))?;
-        for migration in &pending {
-            for statement in migration.statements() {
-                if !statement.trim().is_empty() {
-                    // Simple-query protocol: a breakpoint chunk runs whole.
-                    transaction
-                        .batch_execute(statement)
-                        .await
-                        .map_err(|error| migration_statement_error(migration, statement, &error))?;
-                }
-            }
-            transaction
-                .execute(&set.record_migration_sql(migration), &[])
-                .await
-                .map_err(|error| CliError::MigrationError(error.to_string()))?;
-            applied.push(migration.hash().to_string());
-        }
-        transaction
-            .commit()
-            .await
-            .map_err(|error| CliError::MigrationError(error.to_string()))?;
+        applied.push(migration);
     }
 
     Ok(MigrationResult {
         applied_count: applied.len(),
-        applied_migrations: applied,
+        applied_migrations: applied
+            .iter()
+            .map(|migration| migration.hash().to_string())
+            .collect(),
         repaired_migrations: repaired,
     })
+}
+
+/// Applies and records one migration.
+#[cfg(feature = "tokio-postgres")]
+async fn run_postgres_migration(
+    client: &mut tokio_postgres::Client,
+    set: &Migrations,
+    migration: &drizzle_migrations::Migration,
+) -> Result<(), CliError> {
+    let failed = |error: tokio_postgres::Error| {
+        CliError::MigrationError(format!(
+            "Migration '{}' failed: {}",
+            migration.tag(),
+            postgres_error_text(&error)
+        ))
+    };
+    let statements = migration
+        .statements()
+        .iter()
+        .filter(|statement| !statement.trim().is_empty());
+    if !migration.has_postgres_concurrent_index() {
+        let transaction = client.transaction().await.map_err(failed)?;
+        for statement in statements {
+            // Simple-query protocol: a breakpoint chunk runs whole.
+            transaction
+                .batch_execute(statement)
+                .await
+                .map_err(|error| migration_statement_error(migration, statement, &error))?;
+        }
+        transaction
+            .execute(&set.record_migration_sql(migration), &[])
+            .await
+            .map_err(failed)?;
+        return transaction.commit().await.map_err(failed);
+    }
+
+    // CREATE/DROP INDEX CONCURRENTLY cannot run in a transaction, so the
+    // migration is marked as started, runs statement by statement and is then
+    // marked as finished. A crash in between leaves a mark to repair, not an
+    // unknown part of a schema.
+    client
+        .execute(&set.record_migration_started_sql(migration), &[])
+        .await
+        .map_err(failed)?;
+    for (executed, statement) in statements.enumerate() {
+        if let Err(error) = client.batch_execute(statement).await {
+            // Nothing was applied, so there is nothing to repair, except
+            // for a concurrent index build that left its index.
+            if executed == 0 {
+                let _ = client
+                    .execute(&set.clear_migration_started_sql(migration), &[])
+                    .await;
+            }
+            return Err(migration_statement_error(migration, statement, &error));
+        }
+    }
+    client
+        .execute(&set.record_migration_finished_sql(migration), &[])
+        .await
+        .map_err(failed)?;
+    Ok(())
 }
 
 // ============================================================================
 // LibSQL (local)
 // ============================================================================
 
-#[cfg(feature = "libsql")]
-fn query_libsql_local_counts(path: &str, queries: &[String]) -> Result<Vec<i64>, CliError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Other(format!("Failed to create async runtime: {e}")))?;
-
-    rt.block_on(async {
-        let db = libsql::Builder::new_local(path)
-            .build()
-            .await
-            .map_err(|e| {
-                CliError::ConnectionError(format!("Failed to open LibSQL database '{path}': {e}"))
-            })?;
-        let conn = db
-            .connect()
-            .map_err(|e| CliError::ConnectionError(e.to_string()))?;
-        query_libsql_counts_on_connection(&conn, queries).await
-    })
-}
-
-/// Runs count queries on a libSQL connection (local or remote).
 #[cfg(any(feature = "libsql", feature = "turso"))]
-async fn query_libsql_counts_on_connection(
-    conn: &libsql::Connection,
+async fn query_libsql_counts(
+    target: LibsqlTarget<'_>,
     queries: &[String],
 ) -> Result<Vec<i64>, CliError> {
+    let conn = connect_libsql(target).await?;
     let mut counts = Vec::with_capacity(queries.len());
     for query in queries {
         let mut rows = conn
@@ -3061,30 +2296,69 @@ async fn query_libsql_counts_on_connection(
     Ok(counts)
 }
 
-#[cfg(feature = "libsql")]
-fn execute_libsql_local_statements(path: &str, statements: &[String]) -> Result<(), CliError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Other(format!("Failed to create async runtime: {e}")))?;
-
-    rt.block_on(execute_libsql_local_inner(path, statements))
-}
-
-#[cfg(feature = "libsql")]
-async fn execute_libsql_local_inner(path: &str, statements: &[String]) -> Result<(), CliError> {
-    let db = libsql::Builder::new_local(path)
-        .build()
-        .await
-        .map_err(|e| {
-            CliError::ConnectionError(format!("Failed to open LibSQL database '{path}': {e}"))
-        })?;
-
-    let conn = db
-        .connect()
-        .map_err(|e| CliError::ConnectionError(e.to_string()))?;
+#[cfg(any(feature = "libsql", feature = "turso"))]
+async fn execute_libsql_statements(
+    target: LibsqlTarget<'_>,
+    statements: &[String],
+) -> Result<(), CliError> {
+    let conn = connect_libsql(target).await?;
 
     execute_libsql_sqlite_statements_on_connection(&conn, statements).await
+}
+
+/// Runs a migration's statements in the open transaction, keeping the
+/// triggers its table rebuilds would lose. `failed` words the error of a
+/// statement.
+#[cfg(any(feature = "libsql", feature = "turso"))]
+async fn run_statements_libsql(
+    conn: &libsql::Connection,
+    execution: drizzle_migrations::SqliteMigrationExecution<'_>,
+    failed: impl Fn(&libsql::Error, &str) -> CliError,
+) -> Result<(), CliError> {
+    let guard = execution.trigger_guard();
+    let mut restores = Vec::new();
+    for (index, statement) in execution.statements().enumerate() {
+        if let Some(guard) = guard.as_ref().filter(|guard| guard.index() == index) {
+            let saved = guard.save(&live_triggers_libsql(conn).await?);
+            for statement in &saved.drops {
+                conn.execute(statement, ())
+                    .await
+                    .map_err(|error| failed(&error, statement))?;
+            }
+            restores = saved.restores;
+        }
+        if !statement.trim().is_empty() {
+            conn.execute(statement, ())
+                .await
+                .map_err(|error| failed(&error, statement))?;
+        }
+    }
+    for statement in &restores {
+        conn.execute(statement, ())
+            .await
+            .map_err(|error| failed(&error, statement))?;
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "libsql", feature = "turso"))]
+async fn live_triggers_libsql(
+    conn: &libsql::Connection,
+) -> Result<Vec<drizzle_migrations::sqlite::triggers::LiveTrigger>, CliError> {
+    let error = |error: libsql::Error| CliError::MigrationError(error.to_string());
+    let mut rows = conn
+        .query(drizzle_migrations::sqlite::triggers::TRIGGERS_QUERY, ())
+        .await
+        .map_err(error)?;
+    let mut triggers = Vec::new();
+    while let Some(row) = rows.next().await.map_err(error)? {
+        triggers.push(drizzle_migrations::sqlite::triggers::LiveTrigger {
+            name: row.get(0).map_err(error)?,
+            table: row.get(1).map_err(error)?,
+            sql: row.get(2).map_err(error)?,
+        });
+    }
+    Ok(triggers)
 }
 
 #[cfg(any(feature = "libsql", feature = "turso"))]
@@ -3112,14 +2386,10 @@ async fn execute_libsql_sqlite_statements_on_connection(
             .await
             .map_err(|error| CliError::MigrationError(error.to_string()))?;
         let transaction_result = async {
-            for statement in execution
-                .statements()
-                .filter(|statement| !statement.trim().is_empty())
-            {
-                tx.execute(statement, ()).await.map_err(|error| {
-                    CliError::MigrationError(format!("Statement failed: {error}\n{statement}"))
-                })?;
-            }
+            run_statements_libsql(&tx, execution, |error, statement| {
+                CliError::MigrationError(format!("Statement failed: {error}\n{statement}"))
+            })
+            .await?;
             if execution.suspends_foreign_keys() {
                 verify_sqlite_foreign_keys_libsql_cli(&tx).await?;
             }
@@ -3146,51 +2416,18 @@ async fn execute_libsql_sqlite_statements_on_connection(
     finish_sqlite_foreign_key_scope(result, restore)
 }
 
-#[cfg(feature = "libsql")]
-fn run_libsql_local_migrations(
+#[cfg(any(feature = "libsql", feature = "turso"))]
+async fn inspect_libsql_migrations(
     set: &Migrations,
-    path: &str,
-    repair: bool,
-) -> Result<MigrationResult, CliError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Other(format!("Failed to create async runtime: {e}")))?;
-
-    rt.block_on(run_libsql_local_inner(set, path, repair))
-}
-
-#[cfg(feature = "libsql")]
-fn inspect_libsql_local_migrations(
-    set: &Migrations,
-    path: &str,
+    target: LibsqlTarget<'_>,
 ) -> Result<MigrationPlan, CliError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Other(format!("Failed to create async runtime: {e}")))?;
-
-    rt.block_on(inspect_libsql_local_inner(set, path))
-}
-
-#[cfg(feature = "libsql")]
-async fn inspect_libsql_local_inner(
-    set: &Migrations,
-    path: &str,
-) -> Result<MigrationPlan, CliError> {
-    if !sqlite_database_exists(path) {
+    #[cfg(feature = "libsql")]
+    if let LibsqlTarget::Local(path) = target
+        && !sqlite_database_exists(path)
+    {
         return build_migration_plan(set, &[]);
     }
-    let db = libsql::Builder::new_local(path)
-        .build()
-        .await
-        .map_err(|e| {
-            CliError::ConnectionError(format!("Failed to open LibSQL database '{path}': {e}"))
-        })?;
-
-    let conn = db
-        .connect()
-        .map_err(|e| CliError::ConnectionError(e.to_string()))?;
+    let conn = connect_libsql(target).await?;
 
     let applied = match read_sqlite_tracking_state_libsql(&conn, set).await? {
         TrackingState::Missing => Vec::new(),
@@ -3200,22 +2437,13 @@ async fn inspect_libsql_local_inner(
     build_migration_plan(set, &applied)
 }
 
-#[cfg(feature = "libsql")]
-async fn run_libsql_local_inner(
+#[cfg(any(feature = "libsql", feature = "turso"))]
+async fn run_libsql_migrations(
     set: &Migrations,
-    path: &str,
+    target: LibsqlTarget<'_>,
     repair: bool,
 ) -> Result<MigrationResult, CliError> {
-    let db = libsql::Builder::new_local(path)
-        .build()
-        .await
-        .map_err(|e| {
-            CliError::ConnectionError(format!("Failed to open LibSQL database '{path}': {e}"))
-        })?;
-
-    let conn = db
-        .connect()
-        .map_err(|e| CliError::ConnectionError(e.to_string()))?;
+    let conn = connect_libsql(target).await?;
 
     run_libsql_sqlite_migrations_on_connection(set, &conn, repair).await
 }
@@ -3289,17 +2517,13 @@ async fn run_libsql_sqlite_migrations_on_connection(
 
             let mut applied = Vec::with_capacity(pending.len());
             for (migration, execution) in pending {
-                for statement in execution
-                    .statements()
-                    .filter(|statement| !statement.trim().is_empty())
-                {
-                    tx.execute(statement, ()).await.map_err(|error| {
-                        CliError::MigrationError(format!(
-                            "Migration '{}' failed: {error}",
-                            migration.hash()
-                        ))
-                    })?;
-                }
+                run_statements_libsql(&tx, execution, |error, _| {
+                    CliError::MigrationError(format!(
+                        "Migration '{}' failed: {error}",
+                        migration.hash()
+                    ))
+                })
+                .await?;
                 tx.execute(&set.record_migration_sql(migration), ())
                     .await
                     .map_err(|error| CliError::MigrationError(error.to_string()))?;
@@ -3403,7 +2627,7 @@ async fn verify_sqlite_foreign_keys_libsql_cli(conn: &libsql::Connection) -> Res
     Ok(())
 }
 
-#[cfg(feature = "libsql")]
+#[cfg(any(feature = "libsql", feature = "turso"))]
 async fn query_applied_records_libsql(
     conn: &libsql::Connection,
     set: &Migrations,
@@ -3438,171 +2662,6 @@ async fn query_applied_records_libsql(
 // ============================================================================
 // Turso (remote)
 // ============================================================================
-
-#[cfg(feature = "turso")]
-fn query_turso_counts(
-    url: &str,
-    auth_token: Option<&str>,
-    queries: &[String],
-) -> Result<Vec<i64>, CliError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Other(format!("Failed to create async runtime: {e}")))?;
-
-    rt.block_on(async {
-        let builder =
-            libsql::Builder::new_remote(url.to_string(), auth_token.unwrap_or("").to_string());
-        let db = builder.build().await.map_err(|e| {
-            CliError::ConnectionError(format!("Failed to connect to Turso '{url}': {e}"))
-        })?;
-        let conn = db
-            .connect()
-            .map_err(|e| CliError::ConnectionError(e.to_string()))?;
-        query_libsql_counts_on_connection(&conn, queries).await
-    })
-}
-
-#[cfg(feature = "turso")]
-fn execute_turso_statements(
-    url: &str,
-    auth_token: Option<&str>,
-    statements: &[String],
-) -> Result<(), CliError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Other(format!("Failed to create async runtime: {e}")))?;
-
-    rt.block_on(execute_turso_inner(url, auth_token, statements))
-}
-
-#[cfg(feature = "turso")]
-async fn execute_turso_inner(
-    url: &str,
-    auth_token: Option<&str>,
-    statements: &[String],
-) -> Result<(), CliError> {
-    let builder =
-        libsql::Builder::new_remote(url.to_string(), auth_token.unwrap_or("").to_string());
-
-    let db = builder.build().await.map_err(|e| {
-        CliError::ConnectionError(format!("Failed to connect to Turso '{url}': {e}"))
-    })?;
-
-    let conn = db
-        .connect()
-        .map_err(|e| CliError::ConnectionError(e.to_string()))?;
-
-    execute_libsql_sqlite_statements_on_connection(&conn, statements).await
-}
-
-#[cfg(feature = "turso")]
-fn run_turso_migrations(
-    set: &Migrations,
-    url: &str,
-    auth_token: Option<&str>,
-    repair: bool,
-) -> Result<MigrationResult, CliError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Other(format!("Failed to create async runtime: {e}")))?;
-
-    rt.block_on(run_turso_inner(set, url, auth_token, repair))
-}
-
-#[cfg(feature = "turso")]
-fn inspect_turso_migrations(
-    set: &Migrations,
-    url: &str,
-    auth_token: Option<&str>,
-) -> Result<MigrationPlan, CliError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Other(format!("Failed to create async runtime: {e}")))?;
-
-    rt.block_on(inspect_turso_inner(set, url, auth_token))
-}
-
-#[cfg(feature = "turso")]
-async fn inspect_turso_inner(
-    set: &Migrations,
-    url: &str,
-    auth_token: Option<&str>,
-) -> Result<MigrationPlan, CliError> {
-    let builder =
-        libsql::Builder::new_remote(url.to_string(), auth_token.unwrap_or("").to_string());
-
-    let db = builder.build().await.map_err(|e| {
-        CliError::ConnectionError(format!("Failed to connect to Turso '{url}': {e}"))
-    })?;
-
-    let conn = db
-        .connect()
-        .map_err(|e| CliError::ConnectionError(e.to_string()))?;
-
-    let applied = match read_sqlite_tracking_state_libsql(&conn, set).await? {
-        TrackingState::Missing => Vec::new(),
-        TrackingState::Legacy(rows) => legacy_applied_records(set, &rows)?,
-        TrackingState::Current => query_applied_records_turso(&conn, set).await?,
-    };
-    build_migration_plan(set, &applied)
-}
-
-#[cfg(feature = "turso")]
-async fn run_turso_inner(
-    set: &Migrations,
-    url: &str,
-    auth_token: Option<&str>,
-    repair: bool,
-) -> Result<MigrationResult, CliError> {
-    let builder =
-        libsql::Builder::new_remote(url.to_string(), auth_token.unwrap_or("").to_string());
-
-    let db = builder.build().await.map_err(|e| {
-        CliError::ConnectionError(format!("Failed to connect to Turso '{url}': {e}"))
-    })?;
-
-    let conn = db
-        .connect()
-        .map_err(|e| CliError::ConnectionError(e.to_string()))?;
-
-    run_libsql_sqlite_migrations_on_connection(set, &conn, repair).await
-}
-
-#[cfg(feature = "turso")]
-async fn query_applied_records_turso(
-    conn: &libsql::Connection,
-    set: &Migrations,
-) -> Result<Vec<AppliedMigrationRecord>, CliError> {
-    let mut rows = conn
-        .query(&set.applied_records_sql(), ())
-        .await
-        .map_err(|error| CliError::MigrationError(error.to_string()))?;
-
-    let mut applied = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .await
-        .map_err(|error| CliError::MigrationError(error.to_string()))?
-    {
-        let hash = row
-            .get::<String>(0)
-            .map_err(|error| CliError::MigrationError(error.to_string()))?;
-        let name = row
-            .get::<String>(1)
-            .map_err(|error| CliError::MigrationError(error.to_string()))?;
-        let dirty = row
-            .get::<i64>(2)
-            .map_err(|error| CliError::MigrationError(error.to_string()))?
-            != 0;
-        applied.push(AppliedMigrationRecord { hash, name, dirty });
-    }
-
-    Ok(applied)
-}
 
 // ============================================================================
 // Database Introspection
@@ -3784,113 +2843,21 @@ fn apply_init_metadata(
         migrations_schema,
     )?;
 
-    match &connection.credentials {
+    match Backend::resolve(connection)? {
         #[cfg(feature = "rusqlite")]
-        Credentials::Sqlite { path } if connection.driver == Driver::Rusqlite => {
-            init_sqlite_metadata(path, &set)
-        }
-
-        #[cfg(feature = "rusqlite")]
-        Credentials::Sqlite { .. } => Err(connection_driver_mismatch(connection)),
-
-        #[cfg(not(feature = "rusqlite"))]
-        Credentials::Sqlite { .. } => Err(CliError::MissingDriver {
-            dialect: "SQLite",
-            feature: "rusqlite",
-        }),
-
+        Backend::Rusqlite(path) => init_sqlite_metadata(path, &set),
         #[cfg(any(feature = "libsql", feature = "turso"))]
-        Credentials::Turso { url, auth_token } => {
-            if connection.driver == Driver::Libsql {
-                #[cfg(feature = "libsql")]
-                {
-                    init_libsql_local_metadata(url, &set)
-                }
-                #[cfg(not(feature = "libsql"))]
-                {
-                    Err(CliError::MissingDriver {
-                        dialect: "LibSQL (local)",
-                        feature: "libsql",
-                    })
-                }
-            } else if connection.driver == Driver::Turso {
-                #[cfg(feature = "turso")]
-                {
-                    init_turso_metadata(url, auth_token.as_deref(), &set)
-                }
-                #[cfg(not(feature = "turso"))]
-                {
-                    let _ = auth_token;
-                    Err(CliError::MissingDriver {
-                        dialect: "Turso (remote)",
-                        feature: "turso",
-                    })
-                }
-            } else {
-                Err(connection_driver_mismatch(connection))
-            }
-        }
-
-        #[cfg(all(not(feature = "turso"), not(feature = "libsql")))]
-        Credentials::Turso { .. } => Err(CliError::MissingDriver {
-            dialect: "Turso",
-            feature: "turso or libsql",
-        }),
-
-        Credentials::Postgres(creds) => {
-            let _ = creds;
-            match connection.driver {
-                Driver::PostgresSync => {
-                    #[cfg(feature = "postgres-sync")]
-                    {
-                        init_postgres_sync_metadata(creds, &set)
-                    }
-                    #[cfg(not(feature = "postgres-sync"))]
-                    {
-                        Err(CliError::MissingDriver {
-                            dialect: "PostgreSQL",
-                            feature: "postgres-sync",
-                        })
-                    }
-                }
-                Driver::TokioPostgres => {
-                    #[cfg(feature = "tokio-postgres")]
-                    {
-                        init_postgres_async_metadata(creds, &set)
-                    }
-                    #[cfg(not(feature = "tokio-postgres"))]
-                    {
-                        Err(CliError::MissingDriver {
-                            dialect: "PostgreSQL",
-                            feature: "tokio-postgres",
-                        })
-                    }
-                }
-                _ => Err(connection_driver_mismatch(connection)),
-            }
-        }
-
-        Credentials::MySQL(creds) => mysql::init_metadata(connection.driver, creds, &set),
-
+        Backend::Libsql(target) => block_on(init_libsql_metadata(target, &set)),
+        #[cfg(feature = "tokio-postgres")]
+        Backend::Postgres(creds) => block_on(init_postgres_metadata(creds, &set)),
+        Backend::MySQL(creds) => mysql::init_metadata(connection.driver, creds, &set),
         #[cfg(feature = "d1-http")]
-        Credentials::D1 {
+        Backend::D1 {
             account_id,
             database_id,
             token,
-        } if connection.driver == Driver::D1Http => {
-            d1_http::init_metadata(&set, account_id, database_id, token)
-        }
-
-        #[cfg(feature = "d1-http")]
-        Credentials::D1 { .. } => Err(connection_driver_mismatch(connection)),
-
-        #[cfg(not(feature = "d1-http"))]
-        Credentials::D1 { .. } => Err(CliError::MissingDriver {
-            dialect: "Cloudflare D1 (HTTP)",
-            feature: "d1-http",
-        }),
-
-        Credentials::AwsDataApi { .. } => Err(CliError::UnsupportedForDriver {
+        } => d1_http::init_metadata(&set, account_id, database_id, token),
+        Backend::AwsDataApi => Err(CliError::UnsupportedForDriver {
             operation: "Migration metadata init against AWS Data API",
             driver: "aws-data-api",
             hint: "AWS RDS Data API schema ops are not yet wired into this CLI. Seed the \
@@ -3904,7 +2871,6 @@ fn apply_init_metadata(
     feature = "rusqlite",
     feature = "libsql",
     feature = "turso",
-    feature = "postgres-sync",
     feature = "tokio-postgres",
     feature = "mysql-sync",
     feature = "mysql-async",
@@ -3954,28 +2920,9 @@ fn init_sqlite_metadata(path: &str, set: &Migrations) -> Result<(), CliError> {
     Ok(())
 }
 
-#[cfg(feature = "libsql")]
-fn init_libsql_local_metadata(path: &str, set: &Migrations) -> Result<(), CliError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Other(format!("Failed to create async runtime: {e}")))?;
-
-    rt.block_on(init_libsql_local_metadata_inner(path, set))
-}
-
-#[cfg(feature = "libsql")]
-async fn init_libsql_local_metadata_inner(path: &str, set: &Migrations) -> Result<(), CliError> {
-    let db = libsql::Builder::new_local(path)
-        .build()
-        .await
-        .map_err(|e| {
-            CliError::ConnectionError(format!("Failed to open LibSQL database '{path}': {e}"))
-        })?;
-
-    let conn = db
-        .connect()
-        .map_err(|e| CliError::ConnectionError(e.to_string()))?;
+#[cfg(any(feature = "libsql", feature = "turso"))]
+async fn init_libsql_metadata(target: LibsqlTarget<'_>, set: &Migrations) -> Result<(), CliError> {
+    let conn = connect_libsql(target).await?;
 
     ensure_sqlite_tracking_table_libsql(&conn, set).await?;
 
@@ -3993,102 +2940,8 @@ async fn init_libsql_local_metadata_inner(path: &str, set: &Migrations) -> Resul
     Ok(())
 }
 
-#[cfg(feature = "turso")]
-fn init_turso_metadata(
-    url: &str,
-    auth_token: Option<&str>,
-    set: &Migrations,
-) -> Result<(), CliError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Other(format!("Failed to create async runtime: {e}")))?;
-
-    rt.block_on(init_turso_metadata_inner(url, auth_token, set))
-}
-
-#[cfg(feature = "turso")]
-async fn init_turso_metadata_inner(
-    url: &str,
-    auth_token: Option<&str>,
-    set: &Migrations,
-) -> Result<(), CliError> {
-    let builder =
-        libsql::Builder::new_remote(url.to_string(), auth_token.unwrap_or("").to_string());
-
-    let db = builder.build().await.map_err(|e| {
-        CliError::ConnectionError(format!("Failed to connect to Turso '{url}': {e}"))
-    })?;
-
-    let conn = db
-        .connect()
-        .map_err(|e| CliError::ConnectionError(e.to_string()))?;
-
-    ensure_sqlite_tracking_table_libsql(&conn, set).await?;
-
-    let applied_names = query_applied_names_libsql(&conn, set).await?;
-    validate_init_metadata(&applied_names, set)?;
-
-    let Some(first) = set.all().first() else {
-        return Ok(());
-    };
-
-    conn.execute(&set.record_migration_sql(first), ())
-        .await
-        .map_err(|e| CliError::MigrationError(e.to_string()))?;
-
-    Ok(())
-}
-
-#[cfg(feature = "postgres-sync")]
-fn init_postgres_sync_metadata(creds: &PostgresCreds, set: &Migrations) -> Result<(), CliError> {
-    let mut client = connect_postgres_sync(creds)?;
-
-    if let Some(schema_sql) = set.create_schema_sql() {
-        client
-            .execute(&schema_sql, &[])
-            .map_err(|e| CliError::MigrationError(e.to_string()))?;
-    }
-
-    ensure_postgres_tracking_table_sync(&mut client, set)?;
-
-    let rows = client
-        .query(&set.applied_names_sql(), &[])
-        .map_err(|error| CliError::MigrationError(error.to_string()))?;
-    let applied_names = rows
-        .iter()
-        .map(|row| row.try_get(0))
-        .collect::<Result<Vec<String>, _>>()
-        .map_err(|error| CliError::MigrationError(error.to_string()))?;
-
-    validate_init_metadata(&applied_names, set)?;
-
-    let Some(first) = set.all().first() else {
-        return Ok(());
-    };
-
-    client
-        .execute(&set.record_migration_sql(first), &[])
-        .map_err(|e| CliError::MigrationError(e.to_string()))?;
-
-    Ok(())
-}
-
 #[cfg(feature = "tokio-postgres")]
-fn init_postgres_async_metadata(creds: &PostgresCreds, set: &Migrations) -> Result<(), CliError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Other(format!("Failed to create async runtime: {}", e)))?;
-
-    rt.block_on(init_postgres_async_inner(creds, set))
-}
-
-#[cfg(feature = "tokio-postgres")]
-async fn init_postgres_async_inner(
-    creds: &PostgresCreds,
-    set: &Migrations,
-) -> Result<(), CliError> {
+async fn init_postgres_metadata(creds: &PostgresCreds, set: &Migrations) -> Result<(), CliError> {
     let client = connect_postgres_async(creds).await?;
 
     if let Some(schema_sql) = set.create_schema_sql() {
@@ -4164,118 +3017,19 @@ fn regenerate_schema_from_snapshot(
 
 /// Introspect a database and generate schema code
 fn introspect_database(connection: &ResolvedConnection) -> Result<IntrospectResult, CliError> {
-    match connection.dialect {
-        Dialect::Sqlite | Dialect::Turso => introspect_sqlite_dialect(connection),
-        Dialect::Postgresql => introspect_postgres_dialect(connection),
-        Dialect::Mysql => match &connection.credentials {
-            Credentials::MySQL(creds) => mysql::introspect(connection.driver, creds),
-            _ => Err(connection_driver_mismatch(connection)),
-        },
-    }
-}
-
-/// Introspect SQLite-family databases
-fn introspect_sqlite_dialect(
-    connection: &ResolvedConnection,
-) -> Result<IntrospectResult, CliError> {
-    match &connection.credentials {
+    match Backend::resolve(connection)? {
         #[cfg(feature = "rusqlite")]
-        Credentials::Sqlite { path } if connection.driver == Driver::Rusqlite => {
-            introspect_rusqlite(path)
-        }
-
-        #[cfg(feature = "rusqlite")]
-        Credentials::Sqlite { .. } => Err(connection_driver_mismatch(connection)),
-
-        #[cfg(not(feature = "rusqlite"))]
-        Credentials::Sqlite { .. } => Err(CliError::MissingDriver {
-            dialect: "SQLite",
-            feature: "rusqlite",
-        }),
-
+        Backend::Rusqlite(path) => introspect_rusqlite(path),
         #[cfg(any(feature = "libsql", feature = "turso"))]
-        Credentials::Turso { url, auth_token } => {
-            if connection.driver == Driver::Libsql {
-                #[cfg(feature = "libsql")]
-                {
-                    introspect_libsql_local(url)
-                }
-                #[cfg(not(feature = "libsql"))]
-                {
-                    Err(CliError::MissingDriver {
-                        dialect: "LibSQL (local)",
-                        feature: "libsql",
-                    })
-                }
-            } else if connection.driver == Driver::Turso {
-                #[cfg(feature = "turso")]
-                {
-                    introspect_turso(url, auth_token.as_deref())
-                }
-                #[cfg(not(feature = "turso"))]
-                {
-                    let _ = auth_token;
-                    Err(CliError::MissingDriver {
-                        dialect: "Turso (remote)",
-                        feature: "turso",
-                    })
-                }
-            } else {
-                Err(connection_driver_mismatch(connection))
-            }
-        }
-
-        #[cfg(all(not(feature = "turso"), not(feature = "libsql")))]
-        Credentials::Turso { .. } => Err(CliError::MissingDriver {
-            dialect: "Turso",
-            feature: "turso or libsql",
-        }),
-
-        _ => Err(CliError::Other(
+        Backend::Libsql(target) => block_on(introspect_libsql(target)),
+        #[cfg(feature = "tokio-postgres")]
+        Backend::Postgres(creds) => block_on(introspect_postgres(creds)),
+        Backend::MySQL(creds) => mysql::introspect(connection.driver, creds),
+        #[cfg(feature = "d1-http")]
+        Backend::D1 { .. } => Err(CliError::Other(
             "SQLite introspection requires sqlite path or turso credentials".into(),
         )),
-    }
-}
-
-/// Introspect `PostgreSQL` databases
-fn introspect_postgres_dialect(
-    connection: &ResolvedConnection,
-) -> Result<IntrospectResult, CliError> {
-    match &connection.credentials {
-        Credentials::Postgres(creds) => {
-            let _ = creds;
-            match connection.driver {
-                Driver::PostgresSync => {
-                    #[cfg(feature = "postgres-sync")]
-                    {
-                        introspect_postgres_sync(creds)
-                    }
-                    #[cfg(not(feature = "postgres-sync"))]
-                    {
-                        Err(CliError::MissingDriver {
-                            dialect: "PostgreSQL",
-                            feature: "postgres-sync",
-                        })
-                    }
-                }
-                Driver::TokioPostgres => {
-                    #[cfg(feature = "tokio-postgres")]
-                    {
-                        introspect_postgres_async(creds)
-                    }
-                    #[cfg(not(feature = "tokio-postgres"))]
-                    {
-                        Err(CliError::MissingDriver {
-                            dialect: "PostgreSQL",
-                            feature: "tokio-postgres",
-                        })
-                    }
-                }
-                _ => Err(connection_driver_mismatch(connection)),
-            }
-        }
-
-        _ => Err(CliError::Other(
+        Backend::AwsDataApi => Err(CliError::Other(
             "PostgreSQL introspection requires postgres credentials".into(),
         )),
     }
@@ -4508,19 +3262,18 @@ fn build_sqlite_ddl(raw: SqliteRawData) -> drizzle_migrations::sqlite::SQLiteDDL
     )
 }
 
-#[cfg(feature = "rusqlite")]
-fn introspect_rusqlite(path: &str) -> Result<IntrospectResult, CliError> {
+/// Package raw SQLite catalog data + generated code into an [`IntrospectResult`].
+#[cfg(any(feature = "rusqlite", feature = "libsql", feature = "turso"))]
+fn finalize_sqlite_introspection(
+    raw: SqliteRawData,
+    source: impl std::fmt::Display,
+) -> IntrospectResult {
     use drizzle_migrations::sqlite::codegen::{CodegenOptions, FieldCasing, generate_rust_schema};
 
-    let conn = rusqlite::Connection::open(path).map_err(|e| {
-        CliError::ConnectionError(format!("Failed to open SQLite database '{path}': {e}"))
-    })?;
-
-    let raw = query_rusqlite_raw(&conn)?;
     let ddl = build_sqlite_ddl(raw);
 
     let options = CodegenOptions {
-        module_doc: Some(format!("Schema introspected from {path}")),
+        module_doc: Some(format!("Schema introspected from {source}")),
         include_schema: true,
         schema_name: "Schema".to_string(),
         use_pub: true,
@@ -4535,7 +3288,7 @@ fn introspect_rusqlite(path: &str) -> Result<IntrospectResult, CliError> {
     }
     let snapshot = Snapshot::Sqlite(sqlite_snapshot);
 
-    Ok(IntrospectResult {
+    IntrospectResult {
         schema_code: generated.code,
         table_count: generated.tables.len(),
         index_count: generated.indexes.len(),
@@ -4544,22 +3297,22 @@ fn introspect_rusqlite(path: &str) -> Result<IntrospectResult, CliError> {
         mysql_catalog_defaults: None,
         snapshot,
         snapshot_path: std::path::PathBuf::new(),
-    })
+    }
+}
+
+#[cfg(feature = "rusqlite")]
+fn introspect_rusqlite(path: &str) -> Result<IntrospectResult, CliError> {
+    let conn = rusqlite::Connection::open(path).map_err(|e| {
+        CliError::ConnectionError(format!("Failed to open SQLite database '{path}': {e}"))
+    })?;
+
+    let raw = query_rusqlite_raw(&conn)?;
+    Ok(finalize_sqlite_introspection(raw, path))
 }
 
 // ============================================================================
 // LibSQL Introspection (local)
 // ============================================================================
-
-#[cfg(feature = "libsql")]
-fn introspect_libsql_local(path: &str) -> Result<IntrospectResult, CliError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Other(format!("Failed to create async runtime: {e}")))?;
-
-    rt.block_on(introspect_libsql_inner(path, None))
-}
 
 #[cfg(any(feature = "libsql", feature = "turso"))]
 async fn query_libsql_tables_and_columns(
@@ -4796,424 +3549,28 @@ async fn query_libsql_raw(conn: &libsql::Connection) -> Result<SqliteRawData, Cl
     })
 }
 
-#[cfg(feature = "libsql")]
-async fn introspect_libsql_inner(
-    path: &str,
-    _auth_token: Option<&str>,
-) -> Result<IntrospectResult, CliError> {
-    use drizzle_migrations::sqlite::codegen::{CodegenOptions, FieldCasing, generate_rust_schema};
-
-    let db = libsql::Builder::new_local(path)
-        .build()
-        .await
-        .map_err(|e| {
-            CliError::ConnectionError(format!("Failed to open LibSQL database '{path}': {e}"))
-        })?;
-
-    let conn = db
-        .connect()
-        .map_err(|e| CliError::ConnectionError(e.to_string()))?;
+#[cfg(any(feature = "libsql", feature = "turso"))]
+async fn introspect_libsql(target: LibsqlTarget<'_>) -> Result<IntrospectResult, CliError> {
+    let conn = connect_libsql(target).await?;
 
     let raw = query_libsql_raw(&conn).await?;
-    let ddl = build_sqlite_ddl(raw);
-
-    let options = CodegenOptions {
-        module_doc: Some(format!("Schema introspected from {path}")),
-        include_schema: true,
-        schema_name: "Schema".to_string(),
-        use_pub: true,
-        field_casing: FieldCasing::default(),
-    };
-
-    let generated = generate_rust_schema(&ddl, &options);
-
-    let mut sqlite_snapshot = drizzle_migrations::sqlite::SQLiteSnapshot::new();
-    for entity in ddl.to_entities() {
-        sqlite_snapshot.add_entity(entity);
-    }
-    let snapshot = Snapshot::Sqlite(sqlite_snapshot);
-
-    Ok(IntrospectResult {
-        schema_code: generated.code,
-        table_count: generated.tables.len(),
-        index_count: generated.indexes.len(),
-        view_count: ddl.views.len(),
-        warnings: generated.warnings,
-        mysql_catalog_defaults: None,
-        snapshot,
-        snapshot_path: std::path::PathBuf::new(),
-    })
+    Ok(finalize_sqlite_introspection(raw, target.source()))
 }
 
 // ============================================================================
 // Turso Introspection (remote)
 // ============================================================================
 
-#[cfg(feature = "turso")]
-fn introspect_turso(url: &str, auth_token: Option<&str>) -> Result<IntrospectResult, CliError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Other(format!("Failed to create async runtime: {e}")))?;
-
-    rt.block_on(introspect_turso_inner(url, auth_token))
-}
-
-#[cfg(feature = "turso")]
-async fn introspect_turso_inner(
-    url: &str,
-    auth_token: Option<&str>,
-) -> Result<IntrospectResult, CliError> {
-    use drizzle_migrations::sqlite::codegen::{CodegenOptions, FieldCasing, generate_rust_schema};
-
-    let builder =
-        libsql::Builder::new_remote(url.to_string(), auth_token.unwrap_or("").to_string());
-
-    let db = builder.build().await.map_err(|e| {
-        CliError::ConnectionError(format!("Failed to connect to Turso '{url}': {e}"))
-    })?;
-
-    let conn = db
-        .connect()
-        .map_err(|e| CliError::ConnectionError(e.to_string()))?;
-
-    let raw = query_libsql_raw(&conn).await?;
-    let ddl = build_sqlite_ddl(raw);
-
-    let options = CodegenOptions {
-        module_doc: Some(format!("Schema introspected from Turso: {url}")),
-        include_schema: true,
-        schema_name: "Schema".to_string(),
-        use_pub: true,
-        field_casing: FieldCasing::default(),
-    };
-
-    let generated = generate_rust_schema(&ddl, &options);
-
-    let mut sqlite_snapshot = drizzle_migrations::sqlite::SQLiteSnapshot::new();
-    for entity in ddl.to_entities() {
-        sqlite_snapshot.add_entity(entity);
-    }
-    let snapshot = Snapshot::Sqlite(sqlite_snapshot);
-
-    Ok(IntrospectResult {
-        schema_code: generated.code,
-        table_count: generated.tables.len(),
-        index_count: generated.indexes.len(),
-        view_count: ddl.views.len(),
-        warnings: generated.warnings,
-        mysql_catalog_defaults: None,
-        snapshot,
-        snapshot_path: std::path::PathBuf::new(),
-    })
-}
-
 // ============================================================================
 // PostgreSQL Introspection
 // ============================================================================
 
-#[cfg(feature = "postgres-sync")]
-fn introspect_postgres_sync(creds: &PostgresCreds) -> Result<IntrospectResult, CliError> {
-    let mut client = connect_postgres_sync(creds)?;
-
-    let raw = query_postgres_sync_raw(&mut client)?;
-    let ddl = build_postgres_ddl(raw);
-
-    Ok(finalize_postgres_introspection(
-        &ddl,
-        "configured PostgreSQL database",
-    ))
-}
-
-#[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
-impl PostgresRawData {
-    const fn empty() -> Self {
-        Self {
-            schemas: Vec::new(),
-            tables: Vec::new(),
-            columns: Vec::new(),
-            enums: Vec::new(),
-            sequences: Vec::new(),
-            views: Vec::new(),
-            indexes: Vec::new(),
-            foreign_keys: Vec::new(),
-            primary_keys: Vec::new(),
-            uniques: Vec::new(),
-            checks: Vec::new(),
-            roles: Vec::new(),
-            policies: Vec::new(),
-        }
-    }
-}
-
-#[cfg(feature = "postgres-sync")]
-fn query_postgres_sync_raw(client: &mut postgres::Client) -> Result<PostgresRawData, CliError> {
-    let mut raw = PostgresRawData::empty();
-    query_pg_sync_core(client, &mut raw)?;
-    query_pg_sync_codegen_meta(client, &mut raw)?;
-    query_pg_sync_constraints(client, &mut raw)?;
-    query_pg_sync_security(client, &mut raw)?;
-    Ok(raw)
-}
-
-#[cfg(feature = "postgres-sync")]
-fn query_pg_sync_core(
-    client: &mut postgres::Client,
-    raw: &mut PostgresRawData,
-) -> Result<(), CliError> {
-    use drizzle_migrations::postgres::introspect::{RawColumnInfo, RawTableInfo, queries};
-
-    raw.schemas = client
-        .query(queries::SCHEMAS_QUERY, &[])
-        .map_err(|e| CliError::Other(format!("Failed to query schemas: {e}")))?
-        .into_iter()
-        .map(|row| RawSchemaInfo {
-            name: row.get::<_, String>(0),
-        })
-        .collect();
-
-    raw.tables = client
-        .query(queries::TABLES_QUERY, &[])
-        .map_err(|e| CliError::Other(format!("Failed to query tables: {e}")))?
-        .into_iter()
-        .map(|row| RawTableInfo {
-            schema: row.get::<_, String>(0),
-            name: row.get::<_, String>(1),
-            is_rls_enabled: row.get::<_, bool>(2),
-            is_unlogged: row.get::<_, bool>(3),
-            is_temporary: row.get::<_, bool>(4),
-            tablespace: row.get::<_, Option<String>>(5),
-            comment: row.get::<_, Option<String>>(6),
-        })
-        .collect();
-
-    raw.columns = client
-        .query(queries::COLUMNS_QUERY, &[])
-        .map_err(|e| CliError::Other(format!("Failed to query columns: {e}")))?
-        .into_iter()
-        .map(|row| RawColumnInfo {
-            schema: row.get::<_, String>(0),
-            table: row.get::<_, String>(1),
-            name: row.get::<_, String>(2),
-            column_type: row.get::<_, String>(3),
-            type_schema: row.get::<_, Option<String>>(4),
-            not_null: row.get::<_, bool>(5),
-            default_value: row.get::<_, Option<String>>(6),
-            is_identity: row.get::<_, bool>(7),
-            identity_type: row.get::<_, Option<String>>(8),
-            is_generated: row.get::<_, bool>(9),
-            generated_expression: row.get::<_, Option<String>>(10),
-            generated_stored: row.get::<_, bool>(11),
-            dimensions: row.get::<_, Option<i32>>(12),
-            comment: row.get::<_, Option<String>>(13),
-            ordinal_position: row.get::<_, i32>(14),
-        })
-        .collect();
-
-    Ok(())
-}
-
-#[cfg(feature = "postgres-sync")]
-fn query_pg_sync_codegen_meta(
-    client: &mut postgres::Client,
-    raw: &mut PostgresRawData,
-) -> Result<(), CliError> {
-    use drizzle_migrations::postgres::introspect::{
-        RawEnumInfo, RawSequenceInfo, RawViewInfo, queries,
-    };
-
-    raw.enums = client
-        .query(queries::ENUMS_QUERY, &[])
-        .map_err(|e| CliError::Other(format!("Failed to query enums: {e}")))?
-        .into_iter()
-        .map(|row| RawEnumInfo {
-            schema: row.get::<_, String>(0),
-            name: row.get::<_, String>(1),
-            values: row.get::<_, Vec<String>>(2),
-        })
-        .collect();
-
-    raw.sequences = client
-        .query(queries::SEQUENCES_QUERY, &[])
-        .map_err(|e| CliError::Other(format!("Failed to query sequences: {e}")))?
-        .into_iter()
-        .map(|row| RawSequenceInfo {
-            schema: row.get::<_, String>(0),
-            name: row.get::<_, String>(1),
-            data_type: row.get::<_, Option<String>>(2),
-            start_value: row.get::<_, Option<String>>(3),
-            min_value: row.get::<_, Option<String>>(4),
-            max_value: row.get::<_, Option<String>>(5),
-            increment: row.get::<_, Option<String>>(6),
-            cycle: row.get::<_, Option<bool>>(7),
-            cache_value: row.get::<_, Option<String>>(8),
-            owned_by: row.get::<_, Option<String>>(9),
-        })
-        .collect();
-
-    let view_schema_filters: Option<Vec<String>> = None;
-    raw.views = client
-        .query(queries::VIEWS_QUERY, &[&view_schema_filters])
-        .map_err(|e| CliError::Other(format!("Failed to query views: {e}")))?
-        .into_iter()
-        .map(|row| RawViewInfo {
-            schema: row.get::<_, String>(0),
-            name: row.get::<_, String>(1),
-            definition: row.get::<_, String>(2),
-            is_materialized: row.get::<_, bool>(3),
-        })
-        .collect();
-
-    Ok(())
-}
-
-#[cfg(feature = "postgres-sync")]
-fn query_pg_sync_constraints(
-    client: &mut postgres::Client,
-    raw: &mut PostgresRawData,
-) -> Result<(), CliError> {
-    use drizzle_migrations::postgres::introspect::{
-        RawCheckInfo, RawForeignKeyInfo, RawIndexInfo, RawPrimaryKeyInfo, RawUniqueInfo,
-        action_code_to_string, parse_index_columns, queries,
-    };
-
-    raw.indexes = client
-        .query(queries::INDEXES_QUERY, &[])
-        .map_err(|e| CliError::Other(format!("Failed to query indexes: {e}")))?
-        .into_iter()
-        .map(|row| {
-            let cols: Vec<String> = row.get(6);
-            RawIndexInfo {
-                schema: row.get::<_, String>(0),
-                table: row.get::<_, String>(1),
-                name: row.get::<_, String>(2),
-                is_unique: row.get::<_, bool>(3),
-                is_primary: row.get::<_, bool>(4),
-                method: row.get::<_, String>(5),
-                columns: parse_index_columns(cols),
-                where_clause: row.get::<_, Option<String>>(7),
-                concurrent: false,
-            }
-        })
-        .collect();
-
-    raw.foreign_keys = client
-        .query(queries::FOREIGN_KEYS_QUERY, &[])
-        .map_err(|e| CliError::Other(format!("Failed to query foreign keys: {e}")))?
-        .into_iter()
-        .map(|row| RawForeignKeyInfo {
-            schema: row.get::<_, String>(0),
-            table: row.get::<_, String>(1),
-            name: row.get::<_, String>(2),
-            columns: row.get::<_, Vec<String>>(3),
-            schema_to: row.get::<_, String>(4),
-            table_to: row.get::<_, String>(5),
-            columns_to: row.get::<_, Vec<String>>(6),
-            on_update: action_code_to_string(&row.get::<_, String>(7)),
-            on_delete: action_code_to_string(&row.get::<_, String>(8)),
-            deferrable: row.get::<_, bool>(9),
-            initially_deferred: row.get::<_, bool>(10),
-        })
-        .collect();
-
-    raw.primary_keys = client
-        .query(queries::PRIMARY_KEYS_QUERY, &[])
-        .map_err(|e| CliError::Other(format!("Failed to query primary keys: {e}")))?
-        .into_iter()
-        .map(|row| RawPrimaryKeyInfo {
-            schema: row.get::<_, String>(0),
-            table: row.get::<_, String>(1),
-            name: row.get::<_, String>(2),
-            columns: row.get::<_, Vec<String>>(3),
-        })
-        .collect();
-
-    raw.uniques = client
-        .query(queries::UNIQUES_QUERY, &[])
-        .map_err(|e| CliError::Other(format!("Failed to query unique constraints: {e}")))?
-        .into_iter()
-        .map(|row| RawUniqueInfo {
-            schema: row.get::<_, String>(0),
-            table: row.get::<_, String>(1),
-            name: row.get::<_, String>(2),
-            columns: row.get::<_, Vec<String>>(3),
-            nulls_not_distinct: row.get::<_, bool>(4),
-            deferrable: row.get::<_, bool>(5),
-            initially_deferred: row.get::<_, bool>(6),
-        })
-        .collect();
-
-    raw.checks = client
-        .query(queries::CHECKS_QUERY, &[])
-        .map_err(|e| CliError::Other(format!("Failed to query check constraints: {e}")))?
-        .into_iter()
-        .map(|row| RawCheckInfo {
-            schema: row.get::<_, String>(0),
-            table: row.get::<_, String>(1),
-            name: row.get::<_, String>(2),
-            expression: row.get::<_, String>(3),
-        })
-        .collect();
-
-    Ok(())
-}
-
-#[cfg(feature = "postgres-sync")]
-fn query_pg_sync_security(
-    client: &mut postgres::Client,
-    raw: &mut PostgresRawData,
-) -> Result<(), CliError> {
-    use drizzle_migrations::postgres::introspect::{RawPolicyInfo, RawRoleInfo, queries};
-
-    raw.roles = client
-        .query(queries::ROLES_QUERY, &[])
-        .map_err(|e| CliError::Other(format!("Failed to query roles: {e}")))?
-        .into_iter()
-        .map(|row| RawRoleInfo {
-            name: row.get::<_, String>(0),
-            create_db: row.get::<_, bool>(1),
-            create_role: row.get::<_, bool>(2),
-            inherit: row.get::<_, bool>(3),
-        })
-        .collect();
-
-    raw.policies = client
-        .query(queries::POLICIES_QUERY, &[])
-        .map_err(|e| CliError::Other(format!("Failed to query policies: {e}")))?
-        .into_iter()
-        .map(|row| RawPolicyInfo {
-            schema: row.get::<_, String>(0),
-            table: row.get::<_, String>(1),
-            name: row.get::<_, String>(2),
-            as_clause: row.get::<_, String>(3),
-            for_clause: row.get::<_, String>(4),
-            to: row.get::<_, Vec<String>>(5),
-            using: row.get::<_, Option<String>>(6),
-            with_check: row.get::<_, Option<String>>(7),
-        })
-        .collect();
-
-    Ok(())
-}
-
 #[cfg(feature = "tokio-postgres")]
-fn introspect_postgres_async(creds: &PostgresCreds) -> Result<IntrospectResult, CliError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Other(format!("Failed to create async runtime: {e}")))?;
-
-    rt.block_on(introspect_postgres_async_inner(creds))
-}
-
-#[cfg(feature = "tokio-postgres")]
-async fn introspect_postgres_async_inner(
-    creds: &PostgresCreds,
-) -> Result<IntrospectResult, CliError> {
+async fn introspect_postgres(creds: &PostgresCreds) -> Result<IntrospectResult, CliError> {
     let client = connect_postgres_async(creds).await?;
 
-    let raw = query_postgres_async_raw(&client).await?;
-    let ddl = build_postgres_ddl(raw);
+    let raw = query_postgres_catalog(&client).await?;
+    let ddl = drizzle_migrations::postgres::introspect::assemble_ddl(raw);
 
     Ok(finalize_postgres_introspection(
         &ddl,
@@ -5222,332 +3579,35 @@ async fn introspect_postgres_async_inner(
 }
 
 #[cfg(feature = "tokio-postgres")]
-async fn query_postgres_async_raw(
+async fn query_postgres_catalog(
     client: &tokio_postgres::Client,
-) -> Result<PostgresRawData, CliError> {
-    let mut raw = PostgresRawData::empty();
-    query_pg_async_core(client, &mut raw).await?;
-    query_pg_async_codegen_meta(client, &mut raw).await?;
-    query_pg_async_constraints(client, &mut raw).await?;
-    query_pg_async_security(client, &mut raw).await?;
+) -> Result<drizzle_migrations::postgres::introspect::RawIntrospection, CliError> {
+    use drizzle_migrations::postgres::{catalog, introspect::RawIntrospection};
+
+    let mut raw = RawIntrospection::default();
+    let mut schemas = Vec::new();
+    for query in std::iter::once(&catalog::SCHEMAS).chain(&catalog::QUERIES) {
+        let failed = |e: tokio_postgres::Error| {
+            CliError::Other(format!("Failed to query {}: {e}", query.label))
+        };
+        let rows = client
+            .query(query.sql, &query.params(&schemas.as_slice()))
+            .await
+            .map_err(failed)?;
+        query.read(&rows, &mut raw).map_err(failed)?;
+        if schemas.is_empty() {
+            schemas = raw
+                .schemas
+                .iter()
+                .map(|schema| schema.name().to_string())
+                .collect();
+        }
+    }
     Ok(raw)
-}
-
-#[cfg(feature = "tokio-postgres")]
-async fn query_pg_async_core(
-    client: &tokio_postgres::Client,
-    raw: &mut PostgresRawData,
-) -> Result<(), CliError> {
-    use drizzle_migrations::postgres::introspect::{RawColumnInfo, RawTableInfo, queries};
-
-    raw.schemas = client
-        .query(queries::SCHEMAS_QUERY, &[])
-        .await
-        .map_err(|e| CliError::Other(format!("Failed to query schemas: {e}")))?
-        .into_iter()
-        .map(|row| RawSchemaInfo {
-            name: row.get::<_, String>(0),
-        })
-        .collect();
-
-    raw.tables = client
-        .query(queries::TABLES_QUERY, &[])
-        .await
-        .map_err(|e| CliError::Other(format!("Failed to query tables: {e}")))?
-        .into_iter()
-        .map(|row| RawTableInfo {
-            schema: row.get::<_, String>(0),
-            name: row.get::<_, String>(1),
-            is_rls_enabled: row.get::<_, bool>(2),
-            is_unlogged: row.get::<_, bool>(3),
-            is_temporary: row.get::<_, bool>(4),
-            tablespace: row.get::<_, Option<String>>(5),
-            comment: row.get::<_, Option<String>>(6),
-        })
-        .collect();
-
-    raw.columns = client
-        .query(queries::COLUMNS_QUERY, &[])
-        .await
-        .map_err(|e| CliError::Other(format!("Failed to query columns: {e}")))?
-        .into_iter()
-        .map(|row| RawColumnInfo {
-            schema: row.get::<_, String>(0),
-            table: row.get::<_, String>(1),
-            name: row.get::<_, String>(2),
-            column_type: row.get::<_, String>(3),
-            type_schema: row.get::<_, Option<String>>(4),
-            not_null: row.get::<_, bool>(5),
-            default_value: row.get::<_, Option<String>>(6),
-            is_identity: row.get::<_, bool>(7),
-            identity_type: row.get::<_, Option<String>>(8),
-            is_generated: row.get::<_, bool>(9),
-            generated_expression: row.get::<_, Option<String>>(10),
-            generated_stored: row.get::<_, bool>(11),
-            dimensions: row.get::<_, Option<i32>>(12),
-            comment: row.get::<_, Option<String>>(13),
-            ordinal_position: row.get::<_, i32>(14),
-        })
-        .collect();
-
-    Ok(())
-}
-
-#[cfg(feature = "tokio-postgres")]
-async fn query_pg_async_codegen_meta(
-    client: &tokio_postgres::Client,
-    raw: &mut PostgresRawData,
-) -> Result<(), CliError> {
-    use drizzle_migrations::postgres::introspect::{
-        RawEnumInfo, RawSequenceInfo, RawViewInfo, queries,
-    };
-
-    raw.enums = client
-        .query(queries::ENUMS_QUERY, &[])
-        .await
-        .map_err(|e| CliError::Other(format!("Failed to query enums: {e}")))?
-        .into_iter()
-        .map(|row| RawEnumInfo {
-            schema: row.get::<_, String>(0),
-            name: row.get::<_, String>(1),
-            values: row.get::<_, Vec<String>>(2),
-        })
-        .collect();
-
-    raw.sequences = client
-        .query(queries::SEQUENCES_QUERY, &[])
-        .await
-        .map_err(|e| CliError::Other(format!("Failed to query sequences: {e}")))?
-        .into_iter()
-        .map(|row| RawSequenceInfo {
-            schema: row.get::<_, String>(0),
-            name: row.get::<_, String>(1),
-            data_type: row.get::<_, Option<String>>(2),
-            start_value: row.get::<_, Option<String>>(3),
-            min_value: row.get::<_, Option<String>>(4),
-            max_value: row.get::<_, Option<String>>(5),
-            increment: row.get::<_, Option<String>>(6),
-            cycle: row.get::<_, Option<bool>>(7),
-            cache_value: row.get::<_, Option<String>>(8),
-            owned_by: row.get::<_, Option<String>>(9),
-        })
-        .collect();
-
-    let view_schema_filters: Option<Vec<String>> = None;
-    raw.views = client
-        .query(queries::VIEWS_QUERY, &[&view_schema_filters])
-        .await
-        .map_err(|e| CliError::Other(format!("Failed to query views: {e}")))?
-        .into_iter()
-        .map(|row| RawViewInfo {
-            schema: row.get::<_, String>(0),
-            name: row.get::<_, String>(1),
-            definition: row.get::<_, String>(2),
-            is_materialized: row.get::<_, bool>(3),
-        })
-        .collect();
-
-    Ok(())
-}
-
-#[cfg(feature = "tokio-postgres")]
-async fn query_pg_async_constraints(
-    client: &tokio_postgres::Client,
-    raw: &mut PostgresRawData,
-) -> Result<(), CliError> {
-    use drizzle_migrations::postgres::introspect::{
-        RawCheckInfo, RawForeignKeyInfo, RawIndexInfo, RawPrimaryKeyInfo, RawUniqueInfo,
-        action_code_to_string, parse_index_columns, queries,
-    };
-
-    raw.indexes = client
-        .query(queries::INDEXES_QUERY, &[])
-        .await
-        .map_err(|e| CliError::Other(format!("Failed to query indexes: {e}")))?
-        .into_iter()
-        .map(|row| {
-            let cols: Vec<String> = row.get(6);
-            RawIndexInfo {
-                schema: row.get::<_, String>(0),
-                table: row.get::<_, String>(1),
-                name: row.get::<_, String>(2),
-                is_unique: row.get::<_, bool>(3),
-                is_primary: row.get::<_, bool>(4),
-                method: row.get::<_, String>(5),
-                columns: parse_index_columns(cols),
-                where_clause: row.get::<_, Option<String>>(7),
-                concurrent: false,
-            }
-        })
-        .collect();
-
-    raw.foreign_keys = client
-        .query(queries::FOREIGN_KEYS_QUERY, &[])
-        .await
-        .map_err(|e| CliError::Other(format!("Failed to query foreign keys: {e}")))?
-        .into_iter()
-        .map(|row| RawForeignKeyInfo {
-            schema: row.get::<_, String>(0),
-            table: row.get::<_, String>(1),
-            name: row.get::<_, String>(2),
-            columns: row.get::<_, Vec<String>>(3),
-            schema_to: row.get::<_, String>(4),
-            table_to: row.get::<_, String>(5),
-            columns_to: row.get::<_, Vec<String>>(6),
-            on_update: action_code_to_string(&row.get::<_, String>(7)),
-            on_delete: action_code_to_string(&row.get::<_, String>(8)),
-            deferrable: row.get::<_, bool>(9),
-            initially_deferred: row.get::<_, bool>(10),
-        })
-        .collect();
-
-    raw.primary_keys = client
-        .query(queries::PRIMARY_KEYS_QUERY, &[])
-        .await
-        .map_err(|e| CliError::Other(format!("Failed to query primary keys: {e}")))?
-        .into_iter()
-        .map(|row| RawPrimaryKeyInfo {
-            schema: row.get::<_, String>(0),
-            table: row.get::<_, String>(1),
-            name: row.get::<_, String>(2),
-            columns: row.get::<_, Vec<String>>(3),
-        })
-        .collect();
-
-    raw.uniques = client
-        .query(queries::UNIQUES_QUERY, &[])
-        .await
-        .map_err(|e| CliError::Other(format!("Failed to query unique constraints: {e}")))?
-        .into_iter()
-        .map(|row| RawUniqueInfo {
-            schema: row.get::<_, String>(0),
-            table: row.get::<_, String>(1),
-            name: row.get::<_, String>(2),
-            columns: row.get::<_, Vec<String>>(3),
-            nulls_not_distinct: row.get::<_, bool>(4),
-            deferrable: row.get::<_, bool>(5),
-            initially_deferred: row.get::<_, bool>(6),
-        })
-        .collect();
-
-    raw.checks = client
-        .query(queries::CHECKS_QUERY, &[])
-        .await
-        .map_err(|e| CliError::Other(format!("Failed to query check constraints: {e}")))?
-        .into_iter()
-        .map(|row| RawCheckInfo {
-            schema: row.get::<_, String>(0),
-            table: row.get::<_, String>(1),
-            name: row.get::<_, String>(2),
-            expression: row.get::<_, String>(3),
-        })
-        .collect();
-
-    Ok(())
-}
-
-#[cfg(feature = "tokio-postgres")]
-async fn query_pg_async_security(
-    client: &tokio_postgres::Client,
-    raw: &mut PostgresRawData,
-) -> Result<(), CliError> {
-    use drizzle_migrations::postgres::introspect::{RawPolicyInfo, RawRoleInfo, queries};
-
-    raw.roles = client
-        .query(queries::ROLES_QUERY, &[])
-        .await
-        .map_err(|e| CliError::Other(format!("Failed to query roles: {e}")))?
-        .into_iter()
-        .map(|row| RawRoleInfo {
-            name: row.get::<_, String>(0),
-            create_db: row.get::<_, bool>(1),
-            create_role: row.get::<_, bool>(2),
-            inherit: row.get::<_, bool>(3),
-        })
-        .collect();
-
-    raw.policies = client
-        .query(queries::POLICIES_QUERY, &[])
-        .await
-        .map_err(|e| CliError::Other(format!("Failed to query policies: {e}")))?
-        .into_iter()
-        .map(|row| RawPolicyInfo {
-            schema: row.get::<_, String>(0),
-            table: row.get::<_, String>(1),
-            name: row.get::<_, String>(2),
-            as_clause: row.get::<_, String>(3),
-            for_clause: row.get::<_, String>(4),
-            to: row.get::<_, Vec<String>>(5),
-            using: row.get::<_, Option<String>>(6),
-            with_check: row.get::<_, Option<String>>(7),
-        })
-        .collect();
-
-    Ok(())
-}
-
-/// Minimal schema list for snapshot
-#[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
-#[derive(Debug, Clone)]
-struct RawSchemaInfo {
-    name: String,
-}
-
-/// Aggregated raw introspection data collected from a `PostgreSQL` database.
-///
-/// Shared between `postgres-sync` and `tokio-postgres` code paths — the
-/// collection phase differs (blocking vs async), but the downstream
-/// processing is identical.
-#[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
-struct PostgresRawData {
-    schemas: Vec<RawSchemaInfo>,
-    tables: Vec<drizzle_migrations::postgres::introspect::RawTableInfo>,
-    columns: Vec<drizzle_migrations::postgres::introspect::RawColumnInfo>,
-    enums: Vec<drizzle_migrations::postgres::introspect::RawEnumInfo>,
-    sequences: Vec<drizzle_migrations::postgres::introspect::RawSequenceInfo>,
-    views: Vec<drizzle_migrations::postgres::introspect::RawViewInfo>,
-    indexes: Vec<drizzle_migrations::postgres::introspect::RawIndexInfo>,
-    foreign_keys: Vec<drizzle_migrations::postgres::introspect::RawForeignKeyInfo>,
-    primary_keys: Vec<drizzle_migrations::postgres::introspect::RawPrimaryKeyInfo>,
-    uniques: Vec<drizzle_migrations::postgres::introspect::RawUniqueInfo>,
-    checks: Vec<drizzle_migrations::postgres::introspect::RawCheckInfo>,
-    roles: Vec<drizzle_migrations::postgres::introspect::RawRoleInfo>,
-    policies: Vec<drizzle_migrations::postgres::introspect::RawPolicyInfo>,
-}
-
-/// Build a [`PostgresDDL`] from raw introspection data.
-///
-/// Identical across the sync and async paths — only the query phase differs.
-#[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
-fn build_postgres_ddl(
-    raw: PostgresRawData,
-) -> drizzle_migrations::postgres::collection::PostgresDDL {
-    use drizzle_migrations::postgres::ddl::Schema;
-    use drizzle_migrations::postgres::introspect::{RawIntrospection, assemble_ddl};
-
-    assemble_ddl(RawIntrospection {
-        schemas: raw
-            .schemas
-            .into_iter()
-            .map(|schema| Schema::new(schema.name))
-            .collect(),
-        tables: raw.tables,
-        columns: raw.columns,
-        enums: raw.enums,
-        sequences: raw.sequences,
-        views: raw.views,
-        indexes: raw.indexes,
-        foreign_keys: raw.foreign_keys,
-        primary_keys: raw.primary_keys,
-        unique_constraints: raw.uniques,
-        check_constraints: raw.checks,
-        roles: raw.roles,
-        policies: raw.policies,
-    })
 }
 
 /// Package a generated DDL + generated code into an [`IntrospectResult`].
-#[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
+#[cfg(feature = "tokio-postgres")]
 fn finalize_postgres_introspection(
     ddl: &drizzle_migrations::postgres::collection::PostgresDDL,
     url: &str,
@@ -5590,18 +3650,28 @@ fn finalize_postgres_introspection(
 mod tests {
     use super::*;
 
-    #[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
+    #[cfg(feature = "tokio-postgres")]
     fn test_postgres_url() -> String {
         std::env::var("DATABASE_URL")
             .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/drizzle_test".into())
     }
 
-    #[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
+    #[cfg(feature = "postgres-sync")]
+    fn connect_postgres_sync(
+        creds: &crate::config::PostgresCreds,
+    ) -> Result<postgres::Client, postgres::Error> {
+        let crate::config::PostgresCreds::Url(url) = creds else {
+            unreachable!("test credentials are a URL")
+        };
+        postgres::Client::connect(url, postgres::NoTls)
+    }
+
+    #[cfg(feature = "tokio-postgres")]
     fn test_postgres_creds() -> crate::config::PostgresCreds {
         crate::config::PostgresCreds::Url(test_postgres_url().into_boxed_str())
     }
 
-    #[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
+    #[cfg(feature = "tokio-postgres")]
     fn unique_pg_name(prefix: &str) -> String {
         use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -5889,6 +3959,101 @@ mod tests {
         assert_eq!(foreign_keys, 1);
     }
 
+    /// Old and new `notes` for the trigger tests: `body` becomes `NOT NULL`,
+    /// which takes a rebuild.
+    #[cfg(any(feature = "rusqlite", feature = "libsql"))]
+    fn notes_rebuild() -> Vec<String> {
+        [
+            "PRAGMA foreign_keys=OFF;",
+            "CREATE TABLE `__new_notes` (`id` INTEGER PRIMARY KEY, `body` TEXT NOT NULL);",
+            "INSERT INTO `__new_notes`(`id`, `body`) SELECT `id`, `body` FROM `notes`;",
+            "DROP TABLE `notes`;",
+            "ALTER TABLE `__new_notes` RENAME TO `notes`;",
+            "PRAGMA foreign_keys=ON;",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    #[cfg(any(feature = "rusqlite", feature = "libsql"))]
+    const NOTES_SETUP: &str = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+         CREATE TABLE audit (body TEXT);
+         CREATE TRIGGER audit_notes AFTER INSERT ON notes
+         BEGIN INSERT INTO audit VALUES (new.body); END;";
+
+    #[cfg(feature = "rusqlite")]
+    #[test]
+    fn sqlite_push_and_migrate_rebuilds_keep_triggers() {
+        for migrate in [false, true] {
+            let conn = rusqlite::Connection::open_in_memory().expect("open sqlite");
+            conn.execute_batch(NOTES_SETUP).expect("set up trigger");
+            if migrate {
+                let migration = drizzle_migrations::Migration::with_hash(
+                    "20260825000000_notes",
+                    "",
+                    1,
+                    notes_rebuild(),
+                );
+                let set = Migrations::new(vec![migration], drizzle_types::Dialect::SQLite);
+                run_sqlite_migrations_on_connection(&set, &conn, false).expect("migrate");
+            } else {
+                execute_sqlite_statements_on_connection(&conn, &notes_rebuild()).expect("push");
+            }
+            conn.execute("INSERT INTO notes VALUES (1, 'x')", [])
+                .expect("fire trigger");
+            let audited: String = conn
+                .query_row("SELECT body FROM audit", [], |row| row.get(0))
+                .expect("trigger fired");
+            assert_eq!(audited, "x", "migrate: {migrate}");
+        }
+    }
+
+    // libsql and rusqlite cannot both set up SQLite in one process.
+    #[cfg(all(feature = "libsql", not(feature = "rusqlite")))]
+    #[tokio::test]
+    async fn libsql_push_and_migrate_rebuilds_keep_triggers() {
+        for migrate in [false, true] {
+            let conn = libsql::Builder::new_local(":memory:")
+                .build()
+                .await
+                .expect("open libsql")
+                .connect()
+                .expect("connect");
+            conn.execute_batch(NOTES_SETUP)
+                .await
+                .expect("set up trigger");
+            if migrate {
+                let migration = drizzle_migrations::Migration::with_hash(
+                    "20260825000000_notes",
+                    "",
+                    1,
+                    notes_rebuild(),
+                );
+                let set = Migrations::new(vec![migration], drizzle_types::Dialect::SQLite);
+                run_libsql_sqlite_migrations_on_connection(&set, &conn, false)
+                    .await
+                    .expect("migrate");
+            } else {
+                execute_libsql_sqlite_statements_on_connection(&conn, &notes_rebuild())
+                    .await
+                    .expect("push");
+            }
+            conn.execute("INSERT INTO notes VALUES (1, 'x')", ())
+                .await
+                .expect("fire trigger");
+            let mut rows = conn
+                .query("SELECT body FROM audit", ())
+                .await
+                .expect("read audit");
+            let row = rows.next().await.expect("row").expect("trigger fired");
+            assert_eq!(
+                row.get::<String>(0).expect("body"),
+                "x",
+                "migrate: {migrate}"
+            );
+        }
+    }
+
     #[cfg(feature = "rusqlite")]
     #[test]
     fn declined_destructive_push_is_an_abort_and_applies_nothing() {
@@ -5970,7 +4135,6 @@ mod tests {
         feature = "rusqlite",
         feature = "libsql",
         feature = "turso",
-        feature = "postgres-sync",
         feature = "tokio-postgres",
         feature = "mysql-sync",
         feature = "mysql-async"
@@ -6030,7 +4194,6 @@ mod tests {
         feature = "rusqlite",
         feature = "libsql",
         feature = "turso",
-        feature = "postgres-sync",
         feature = "tokio-postgres",
         feature = "mysql-sync",
         feature = "mysql-async",
@@ -6070,7 +4233,6 @@ mod tests {
         feature = "rusqlite",
         feature = "libsql",
         feature = "turso",
-        feature = "postgres-sync",
         feature = "tokio-postgres",
         feature = "mysql-sync",
         feature = "mysql-async",
@@ -6122,7 +4284,6 @@ mod tests {
         feature = "rusqlite",
         feature = "libsql",
         feature = "turso",
-        feature = "postgres-sync",
         feature = "tokio-postgres",
         feature = "mysql-sync",
         feature = "mysql-async",
@@ -6159,7 +4320,6 @@ mod tests {
         feature = "rusqlite",
         feature = "libsql",
         feature = "turso",
-        feature = "postgres-sync",
         feature = "tokio-postgres",
         feature = "mysql-sync",
         feature = "mysql-async",
@@ -6238,7 +4398,6 @@ mod tests {
         feature = "rusqlite",
         feature = "libsql",
         feature = "turso",
-        feature = "postgres-sync",
         feature = "tokio-postgres",
         feature = "mysql-sync",
         feature = "mysql-async",
@@ -6283,7 +4442,7 @@ mod tests {
         assert!(plan.findings.is_empty());
     }
 
-    #[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
+    #[cfg(feature = "tokio-postgres")]
     #[test]
     fn postgres_concurrent_index_detection_is_case_insensitive() {
         assert!(is_postgres_concurrent_index_statement(
@@ -6300,7 +4459,7 @@ mod tests {
         ));
     }
 
-    #[cfg(any(feature = "postgres-sync", feature = "tokio-postgres"))]
+    #[cfg(feature = "tokio-postgres")]
     #[test]
     fn postgres_concurrent_index_detection_over_statement_list() {
         let with_concurrent = vec![
@@ -6342,10 +4501,8 @@ pub struct Users {
 pub struct UsersEmailIdx(Users::email);
 "#;
 
-        let prev =
-            Snapshot::from_parse_result(&SchemaParser::parse(previous), Dialect::PostgreSQL, None);
-        let curr =
-            Snapshot::from_parse_result(&SchemaParser::parse(current), Dialect::PostgreSQL, None);
+        let prev = Snapshot::from_parse_result(&SchemaParser::parse(previous), Dialect::PostgreSQL);
+        let curr = Snapshot::from_parse_result(&SchemaParser::parse(current), Dialect::PostgreSQL);
 
         let plan = generate_push_sql(&prev, &curr, false, &drizzle_migrations::DiffOptions::new())
             .expect("push sql generation");
@@ -6379,9 +4536,8 @@ pub struct Users {
 }
 "#;
         let current =
-            Snapshot::from_parse_result(&SchemaParser::parse(introspected), Dialect::MySQL, None);
-        let desired =
-            Snapshot::from_parse_result(&SchemaParser::parse(desired), Dialect::MySQL, None);
+            Snapshot::from_parse_result(&SchemaParser::parse(introspected), Dialect::MySQL);
+        let desired = Snapshot::from_parse_result(&SchemaParser::parse(desired), Dialect::MySQL);
         let options = drizzle_migrations::DiffOptions::new()
             .mysql_catalog_defaults(MySQLCatalogDefaults::new().engine("InnoDB"));
 
@@ -6428,7 +4584,7 @@ pub struct Users {
 "#;
 
         let parsed = SchemaParser::parse(code);
-        let mut snapshot = Snapshot::from_parse_result(&parsed, BaseDialect::PostgreSQL, None);
+        let mut snapshot = Snapshot::from_parse_result(&parsed, BaseDialect::PostgreSQL);
         let filters = SnapshotFilters {
             tables: Some(vec!["admin.*".to_string()]),
             schemas: None,
@@ -6478,7 +4634,7 @@ pub struct UsersPublic {
 "#;
 
         let parsed = SchemaParser::parse(code);
-        let mut snapshot = Snapshot::from_parse_result(&parsed, BaseDialect::PostgreSQL, None);
+        let mut snapshot = Snapshot::from_parse_result(&parsed, BaseDialect::PostgreSQL);
         let filters = SnapshotFilters {
             tables: Some(vec!["users_*".to_string()]),
             schemas: Some(vec!["!dev".to_string()]),
@@ -6537,7 +4693,7 @@ pub struct Users {
 "#;
 
         let parsed = SchemaParser::parse(code);
-        let mut snapshot = Snapshot::from_parse_result(&parsed, BaseDialect::PostgreSQL, None);
+        let mut snapshot = Snapshot::from_parse_result(&parsed, BaseDialect::PostgreSQL);
         let filters = SnapshotFilters {
             tables: None,
             schemas: None,
@@ -6594,7 +4750,7 @@ pub struct Users {
 
     #[test]
     fn regenerate_sqlite_schema_applies_introspect_casing() {
-        use crate::config::{Casing, IntrospectCasing};
+        use crate::config::IntrospectCasing;
         use drizzle_migrations::parser::SchemaParser;
         use drizzle_types::Dialect as BaseDialect;
 
@@ -6608,8 +4764,7 @@ pub struct AuditLogs {
 "#;
 
         let parsed = SchemaParser::parse(code);
-        let snapshot =
-            Snapshot::from_parse_result(&parsed, BaseDialect::SQLite, Some(Casing::SnakeCase));
+        let snapshot = Snapshot::from_parse_result(&parsed, BaseDialect::SQLite);
 
         let mut camel = IntrospectResult {
             schema_code: String::new(),
@@ -6694,7 +4849,7 @@ pub struct Schema {
 
     #[test]
     fn regenerate_postgres_schema_applies_introspect_casing() {
-        use crate::config::{Casing, IntrospectCasing};
+        use crate::config::IntrospectCasing;
         use drizzle_migrations::parser::SchemaParser;
         use drizzle_types::Dialect as BaseDialect;
 
@@ -6708,8 +4863,7 @@ pub struct AuditLogs {
 "#;
 
         let parsed = SchemaParser::parse(code);
-        let snapshot =
-            Snapshot::from_parse_result(&parsed, BaseDialect::PostgreSQL, Some(Casing::SnakeCase));
+        let snapshot = Snapshot::from_parse_result(&parsed, BaseDialect::PostgreSQL);
 
         let mut camel = IntrospectResult {
             schema_code: String::new(),
@@ -6794,7 +4948,6 @@ pub struct Schema {
 
     #[test]
     fn regenerate_postgres_schema_applies_introspect_datetime() {
-        use crate::config::Casing;
         use drizzle_migrations::parser::SchemaParser;
         use drizzle_types::Dialect as BaseDialect;
 
@@ -6808,8 +4961,7 @@ pub struct Events {
 }
 "#;
         let parsed = SchemaParser::parse(code);
-        let snapshot =
-            Snapshot::from_parse_result(&parsed, BaseDialect::PostgreSQL, Some(Casing::SnakeCase));
+        let snapshot = Snapshot::from_parse_result(&parsed, BaseDialect::PostgreSQL);
         let mut result = IntrospectResult {
             schema_code: String::new(),
             table_count: 0,
@@ -6877,7 +5029,7 @@ pub struct Events {
             drizzle_migrations::Tracking::POSTGRES.schema(migration_schema.clone()),
         );
 
-        let result = run_postgres_sync_migrations(&set, &creds, false)
+        let result = block_on(run_postgres_migrations(&set, &creds, false))
             .expect("sync migration with concurrent index should succeed");
         assert_eq!(result.applied_count, 1);
 
@@ -6895,6 +5047,52 @@ pub struct Events {
         let _ = verify_client.batch_execute(&format!(
             "DROP TABLE IF EXISTS \"{table}\" CASCADE; \
              DROP SCHEMA IF EXISTS \"{migration_schema}\" CASCADE;"
+        ));
+    }
+
+    /// PostgreSQL has a new enum value only once the transaction that adds it
+    /// is committed.
+    #[cfg(feature = "postgres-sync")]
+    #[test]
+    fn postgres_migrations_are_committed_one_by_one() {
+        use drizzle_migrations::{Migration, Migrations};
+        use drizzle_types::Dialect;
+
+        let creds = test_postgres_creds();
+        let mut client = connect_postgres_sync(&creds).expect("connect to PostgreSQL");
+        let level = unique_pg_name("cli_level");
+        let schema = unique_pg_name("cli_level_mig");
+        client
+            .batch_execute(&format!("CREATE TYPE \"{level}\" AS ENUM ('low')"))
+            .expect("create the enum");
+        let migrations = [
+            format!("ALTER TYPE \"{level}\" ADD VALUE 'high'"),
+            format!("CREATE TABLE \"{level}_t\" (l \"{level}\" DEFAULT 'high')"),
+            "SELECT no_such_column".to_owned(),
+        ];
+        let migrations = migrations
+            .iter()
+            .enumerate()
+            .map(|(index, sql)| Migration::new(&format!("2026021200000{index}_{level}"), sql));
+        let set = Migrations::with_tracking(
+            migrations.collect(),
+            Dialect::PostgreSQL,
+            drizzle_migrations::Tracking::POSTGRES.schema(schema.clone()),
+        );
+
+        let error = block_on(run_postgres_migrations(&set, &creds, false)).unwrap_err();
+        assert!(error.to_string().contains("no_such_column"), "{error}");
+        let applied: i64 = client
+            .query_one(
+                &format!("SELECT count(*) FROM \"{schema}\".\"__drizzle_migrations\""),
+                &[],
+            )
+            .expect("count the applied migrations")
+            .get(0);
+        assert_eq!(applied, 2);
+
+        let _ = client.batch_execute(&format!(
+            "DROP TABLE \"{level}_t\"; DROP TYPE \"{level}\"; DROP SCHEMA \"{schema}\" CASCADE"
         ));
     }
 
@@ -6947,7 +5145,7 @@ pub struct Events {
             .expect("insert legacy applied migration row");
         drop(client);
 
-        let result = run_postgres_sync_migrations(&set, &creds, false)
+        let result = block_on(run_postgres_migrations(&set, &creds, false))
             .expect("sync migration upgrade should succeed");
         assert_eq!(result.applied_count, 1);
         assert_eq!(result.applied_migrations, vec![second.hash().to_string()]);
@@ -7045,12 +5243,12 @@ pub struct Events {
 
         let set =
             Migrations::with_tracking(vec![applied.clone()], Dialect::PostgreSQL, tracking.clone());
-        let result = run_postgres_sync_migrations(&set, &creds, false)
+        let result = block_on(run_postgres_migrations(&set, &creds, false))
             .expect("a half-upgraded tracking table is completed");
         assert_eq!(result.applied_count, 0);
 
         let set = Migrations::with_tracking(vec![applied, broken], Dialect::PostgreSQL, tracking);
-        let error = run_postgres_sync_migrations(&set, &creds, false)
+        let error = block_on(run_postgres_migrations(&set, &creds, false))
             .expect_err("the broken migration fails")
             .to_string();
         assert!(error.contains("20230401000000_cli_broken"), "{error}");
@@ -7101,7 +5299,7 @@ pub struct Events {
                 .map(|_| {
                     scope.spawn(|| {
                         barrier.wait();
-                        run_postgres_sync_migrations(&set, &creds, false)
+                        block_on(run_postgres_migrations(&set, &creds, false))
                             .map(|result| result.applied_count)
                             .map_err(|error| error.to_string())
                     })
@@ -7165,7 +5363,7 @@ pub struct Events {
             .expect("insert unmatched legacy row");
         drop(client);
 
-        let err = run_postgres_sync_migrations(&set, &creds, false)
+        let err = block_on(run_postgres_migrations(&set, &creds, false))
             .expect_err("unmatched legacy metadata should fail");
         assert!(err.to_string().contains("do not match local migrations"));
 
@@ -7234,7 +5432,7 @@ pub struct Events {
                 drizzle_migrations::Tracking::POSTGRES.schema(migration_schema.clone()),
             );
 
-            let result = run_postgres_async_inner(&set, &creds, false)
+            let result = run_postgres_migrations(&set, &creds, false)
                 .await
                 .expect("async migration with concurrent index should succeed");
             assert_eq!(result.applied_count, 1);
@@ -7316,7 +5514,7 @@ pub struct Events {
                 .await
                 .expect("insert legacy applied migration row");
 
-            let result = run_postgres_async_inner(&set, &creds, false)
+            let result = run_postgres_migrations(&set, &creds, false)
                 .await
                 .expect("async migration upgrade should succeed");
             assert_eq!(result.applied_count, 1);

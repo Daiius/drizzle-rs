@@ -16,7 +16,8 @@ use drizzle_types::mysql::ddl::{
     InlineEnum, InlineType, PrimaryKey, ReferentialAction, Table, View, ViewAlgorithm,
     ViewCheckOption, ViewSqlSecurity,
 };
-use drizzle_types::mysql::default::{canonical_default, is_current_timestamp, is_parenthesized};
+use drizzle_types::mysql::default::{canonical_default, is_current_timestamp};
+use drizzle_types::{Dialect, parens::parenthesize};
 
 use super::{MySQLCatalogDefaults, MySQLDDL, MySQLSnapshot, ValidationError};
 
@@ -369,13 +370,27 @@ pub fn assemble_ddl(mut raw: RawIntrospection) -> Result<MySQLDDL, IntrospectErr
         ensure_database(database, &view.database)?;
         let mut entity = View::new(view.name, view.definition);
         entity.database = Some(Cow::Owned(database.to_string()));
-        entity.algorithm = parse_view_algorithm(view.algorithm.as_deref())?;
+        entity.algorithm = keyword(
+            view.algorithm.as_deref(),
+            "view algorithm",
+            ViewAlgorithm::from_sql,
+        )?;
         // DEFINER names the account whose privileges MySQL uses at runtime.
         // It is server-owned catalog metadata, not part of the MySQLView
         // source model, and retaining it would recreate every pulled view.
         entity.definer = None;
-        entity.sql_security = parse_view_security(view.sql_security.as_deref())?;
-        entity.check_option = parse_view_check(view.check_option.as_deref())?;
+        entity.sql_security = keyword(
+            view.sql_security.as_deref(),
+            "view SQL security",
+            ViewSqlSecurity::from_sql,
+        )?;
+        entity.check_option = keyword(
+            view.check_option
+                .as_deref()
+                .filter(|option| !option.eq_ignore_ascii_case("NONE")),
+            "view check option",
+            ViewCheckOption::from_sql,
+        )?;
         entity.charset = nonempty(view.charset);
         entity.collation = nonempty(view.collation);
         ddl.views.push(entity);
@@ -507,10 +522,10 @@ fn normalize_default(column: &RawColumnInfo) -> Option<Cow<'static, str>> {
         } else {
             expression
         };
-        if (temporal && is_current_timestamp(&expression)) || is_parenthesized(&expression) {
+        if temporal && is_current_timestamp(&expression) {
             expression
         } else {
-            format!("({expression})")
+            parenthesize(Dialect::MySQL, &expression).into_owned()
         }
     } else if temporal && is_current_timestamp(value) {
         // MySQL before 8.0.13 and MariaDB report CURRENT_TIMESTAMP without
@@ -862,76 +877,31 @@ fn group_foreign_keys(
             );
             foreign_key.database = Some(Cow::Owned(database.to_string()));
             foreign_key.foreign_database = Some(Cow::Owned(database.to_string()));
-            foreign_key.on_update = referential_action(&first.on_update)?;
-            foreign_key.on_delete = referential_action(&first.on_delete)?;
+            foreign_key.on_update = keyword(
+                Some(&first.on_update),
+                "referential action",
+                ReferentialAction::from_sql,
+            )?;
+            foreign_key.on_delete = keyword(
+                Some(&first.on_delete),
+                "referential action",
+                ReferentialAction::from_sql,
+            )?;
             Ok(foreign_key)
         })
         .collect()
 }
 
-fn referential_action(value: &str) -> Result<Option<ReferentialAction>, IntrospectError> {
-    let action = match value.trim().to_ascii_uppercase().as_str() {
-        "CASCADE" => Some(ReferentialAction::Cascade),
-        "SET NULL" => Some(ReferentialAction::SetNull),
-        "RESTRICT" => Some(ReferentialAction::Restrict),
-        "NO ACTION" => Some(ReferentialAction::NoAction),
-        "" => None,
-        other => {
-            return Err(IntrospectError::InvalidCatalog(format!(
-                "unsupported referential action `{other}`"
-            )));
-        }
-    };
-    Ok(action)
-}
-
-fn parse_view_algorithm(value: Option<&str>) -> Result<Option<ViewAlgorithm>, IntrospectError> {
-    parse_enum(
-        value,
-        |value| match value {
-            "UNDEFINED" => Some(ViewAlgorithm::Undefined),
-            "MERGE" => Some(ViewAlgorithm::Merge),
-            "TEMPTABLE" => Some(ViewAlgorithm::Temptable),
-            _ => None,
-        },
-        "view algorithm",
-    )
-}
-
-fn parse_view_security(value: Option<&str>) -> Result<Option<ViewSqlSecurity>, IntrospectError> {
-    parse_enum(
-        value,
-        |value| match value {
-            "DEFINER" => Some(ViewSqlSecurity::Definer),
-            "INVOKER" => Some(ViewSqlSecurity::Invoker),
-            _ => None,
-        },
-        "view SQL security",
-    )
-}
-
-fn parse_view_check(value: Option<&str>) -> Result<Option<ViewCheckOption>, IntrospectError> {
-    parse_enum(
-        value.filter(|value| !value.eq_ignore_ascii_case("NONE")),
-        |value| match value {
-            "CASCADED" => Some(ViewCheckOption::Cascaded),
-            "LOCAL" => Some(ViewCheckOption::Local),
-            _ => None,
-        },
-        "view check option",
-    )
-}
-
-fn parse_enum<T>(
+/// Reads a catalog column that holds an SQL keyword or nothing.
+fn keyword<T>(
     value: Option<&str>,
-    parse: impl FnOnce(&str) -> Option<T>,
     kind: &str,
+    from_sql: fn(&str) -> Option<T>,
 ) -> Result<Option<T>, IntrospectError> {
-    let Some(value) = value else {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    let normalized = value.trim().to_ascii_uppercase();
-    parse(&normalized)
+    from_sql(value)
         .map(Some)
         .ok_or_else(|| IntrospectError::InvalidCatalog(format!("unsupported {kind} `{value}`")))
 }
@@ -1092,6 +1062,7 @@ ORDER BY v.TABLE_NAME"#;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mysql::codegen::{CodegenOptions, generate_rust_schema};
     use crate::mysql::{DiffOptions, compute_migration, compute_migration_with};
     use crate::{parser::SchemaParser, schema::Snapshot};
     use drizzle_types::{Dialect, mysql::ddl::MySQLEntity};
@@ -1326,8 +1297,7 @@ pub struct Users {
 "#,
         );
         assert!(parsed.errors.is_empty(), "{:#?}", parsed.errors);
-        let Snapshot::MySQL(snapshot) = Snapshot::from_parse_result(&parsed, Dialect::MySQL, None)
-        else {
+        let Snapshot::MySQL(snapshot) = Snapshot::from_parse_result(&parsed, Dialect::MySQL) else {
             panic!("expected MySQL snapshot")
         };
         let desired =
@@ -1604,6 +1574,79 @@ pub struct Users {
         assert_eq!(check.expression, "((`status` <> 'b''ad') and (`id` > 0))");
         // ENFORCED is the default and not part of the schema.
         assert_eq!(check.enforced, None);
+    }
+
+    #[test]
+    fn introspected_indexes_reach_the_generated_schema() {
+        let part =
+            |name: &str, column: &str, sequence, unique: bool, descending: bool| RawIndexPart {
+                database: "app".to_string(),
+                table: "users".to_string(),
+                name: name.to_string(),
+                non_unique: !unique,
+                sequence,
+                column_name: Some(column.to_string()),
+                expression: None,
+                prefix_length: None,
+                collation: Some(if descending { "D" } else { "A" }.to_string()),
+                index_type: Some("BTREE".to_string()),
+                comment: None,
+                // MySQL reports a visibility for every index.
+                visible: Some(true),
+            };
+        let mut raw = raw();
+        raw.columns.retain(|column| column.name == "id");
+        for name in ["age", "score"] {
+            let mut column = catalog_column(name, "int", "", "");
+            column.default_value = None;
+            raw.columns.push(column);
+        }
+        raw.indexes.extend([
+            part("users_age_idx", "age", 1, false, false),
+            part("users_age_score", "age", 1, true, false),
+            part("users_age_score", "score", 2, true, true),
+        ]);
+        let mut hidden = part("users_hidden", "score", 1, false, false);
+        hidden.visible = Some(false);
+        let live = assemble_ddl(raw.clone()).expect("valid catalog");
+
+        let generated = generate_rust_schema(&live, &CodegenOptions::default())
+            .expect("catalog is representable");
+        assert!(
+            !generated.warnings.iter().any(|w| w.contains("index")),
+            "{:#?}",
+            generated.warnings
+        );
+        assert_eq!(generated.indexes.len(), 2, "{}", generated.code);
+
+        let parsed = SchemaParser::parse(&generated.code);
+        assert!(parsed.errors.is_empty(), "{:#?}", parsed.errors);
+        let Snapshot::MySQL(snapshot) = Snapshot::from_parse_result(&parsed, Dialect::MySQL) else {
+            panic!("expected MySQL snapshot")
+        };
+        let desired = MySQLDDL::try_from_entities(snapshot.ddl).expect("valid generated schema");
+        let migration = compute_migration(&live, &desired).expect("comparable");
+        assert!(
+            migration.sql_statements.is_empty(),
+            "{}\n{:#?}",
+            generated.code,
+            migration.sql_statements
+        );
+
+        // An invisible index has no attribute, so it is reported instead.
+        raw.indexes.push(hidden);
+        let live = assemble_ddl(raw).expect("valid catalog");
+        let generated = generate_rust_schema(&live, &CodegenOptions::default())
+            .expect("catalog is representable");
+        assert_eq!(generated.indexes.len(), 2);
+        assert!(
+            generated
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("invisible index users_hidden")),
+            "{:#?}",
+            generated.warnings
+        );
     }
 
     #[test]

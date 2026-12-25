@@ -1,6 +1,7 @@
 use crate::SQLConstraintKind;
 use crate::prelude::*;
-use crate::{Dialect, Param, Placeholder, SQLParam, sql::tokens::Token};
+use crate::{BorrowedParam, Dialect, Param, Placeholder, SQLParam, sql::tokens::Token};
+use drizzle_types::postgres::ddl::IdentityDef;
 
 // ==================== Dialect enums ====================
 
@@ -32,28 +33,33 @@ pub trait SQLEnumVariants {
     const DEFAULT_LITERALS: &'static [&'static str] = &[];
 }
 
-/// The SQL literal of `T`'s variant `label` as a column `DEFAULT`, from
-/// [`SQLEnumVariants::DEFAULT_LITERALS`].
+/// The SQL literal of a variant of `T` as a column `DEFAULT`, from
+/// [`SQLEnumVariants::DEFAULT_LITERALS`]. `default` is the variant's label or,
+/// if `T` is stored as a number, that number.
 ///
 /// The table macros call this in a const context, so a `default` that names
 /// no variant fails to compile.
 ///
 /// # Panics
 ///
-/// When `label` is not a variant of `T`.
+/// When `default` is not a variant of `T`.
 #[must_use]
-pub const fn enum_default_literal<T: SQLEnumVariants>(label: &str) -> &'static str {
+pub const fn enum_default_literal<T: SQLEnumVariants>(default: &str) -> &'static str {
     let mut index = 0;
-    while index < T::VARIANTS.len() {
-        if str_eq(T::VARIANTS[index].label, label) && index < T::DEFAULT_LITERALS.len() {
-            return T::DEFAULT_LITERALS[index];
+    while index < T::VARIANTS.len() && index < T::DEFAULT_LITERALS.len() {
+        let literal = T::DEFAULT_LITERALS[index];
+        if str_eq(T::VARIANTS[index].label, default) || str_eq(literal, default) {
+            return literal;
         }
         index += 1;
     }
     panic!("the column default is not a variant of its enum type")
 }
 
-const fn str_eq(left: &str, right: &str) -> bool {
+/// Whether two strings are equal, in a constant expression.
+#[doc(hidden)]
+#[must_use]
+pub const fn str_eq(left: &str, right: &str) -> bool {
     let (left, right) = (left.as_bytes(), right.as_bytes());
     if left.len() != right.len() {
         return false;
@@ -88,8 +94,11 @@ pub enum ColumnDialect {
         dimensions: Option<i32>,
         is_serial: bool,
         is_bigserial: bool,
-        is_generated_identity: bool,
-        is_identity_always: bool,
+        /// The options of a `GENERATED ... AS IDENTITY` column.
+        identity: Option<IdentityDef>,
+        /// The schema of the column's type, if the type is one the schema
+        /// creates, such as a native enum.
+        type_schema: Option<&'static str>,
         default: Option<&'static str>,
         generated_expression: Option<&'static str>,
         generated_stored: bool,
@@ -106,7 +115,19 @@ pub enum ColumnDialect {
         charset: Option<&'static str>,
         collate: Option<&'static str>,
         on_update: Option<&'static str>,
+        comment: Option<&'static str>,
+        /// The values of an `ENUM` or `SET` column, `None` for other columns.
+        values: Option<MySQLValues>,
     },
+}
+
+/// The values in a MySQL column's type, in declaration order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MySQLValues {
+    /// The column holds one of the values.
+    Enum(&'static [&'static str]),
+    /// The column holds any combination of the values.
+    Set(&'static [&'static str]),
 }
 
 /// Table metadata that applies to one dialect only.
@@ -180,6 +201,8 @@ pub struct ConstraintRef {
     pub kind: SQLConstraintKind,
     pub columns: &'static [&'static str],
     pub check_expression: Option<&'static str>,
+    /// Whether a PostgreSQL unique constraint treats NULLs as equal.
+    pub nulls_not_distinct: bool,
     pub deferrable: bool,
     pub initially_deferred: bool,
 }
@@ -237,6 +260,24 @@ impl TableRef {
                 comment: None,
             },
         }
+    }
+}
+
+impl TableRef {
+    /// Whether `column`, one of this table's, is another name for SQLite's
+    /// rowid: the only column of the primary key, declared `INTEGER`.
+    #[must_use]
+    pub(crate) fn is_rowid(&self, column: &ColumnRef) -> bool {
+        matches!(
+            self.dialect,
+            TableDialect::SQLite {
+                without_rowid: false,
+                ..
+            }
+        ) && column.sql_type.eq_ignore_ascii_case("INTEGER")
+            && self
+                .primary_key
+                .is_some_and(|key| *key.columns == [column.name])
     }
 }
 
@@ -592,15 +633,6 @@ impl<'a, V: SQLParam> SQLChunk<'a, V> {
         Self::Column(ColumnSqlRef::from_column_ref(column))
     }
 
-    /// Creates a parameter chunk that borrows its value.
-    #[inline]
-    pub const fn param_borrowed(value: &'a V, placeholder: Placeholder) -> Self {
-        Self::Param(Param {
-            value: Some(Cow::Borrowed(value)),
-            placeholder,
-        })
-    }
-
     // ==================== non-const constructors ====================
 
     /// Creates a quoted identifier.
@@ -679,6 +711,23 @@ impl<'a, V: SQLParam> SQLChunk<'a, V> {
             | SQLChunk::Param(_)
             | SQLChunk::Table(_)
             | SQLChunk::Column(_) => true,
+        }
+    }
+}
+
+impl<V: BorrowedParam> SQLChunk<'_, V> {
+    /// Copies the text or value the chunk borrows, giving a chunk valid for
+    /// any lifetime, `'static` included.
+    #[must_use]
+    pub fn into_owned<'b>(self) -> SQLChunk<'b, V::At<'b>> {
+        match self {
+            Self::Token(token) => SQLChunk::Token(token),
+            Self::Ident(name) => SQLChunk::Ident(Cow::Owned(name.into_owned())),
+            Self::Raw(text) => SQLChunk::Raw(Cow::Owned(text.into_owned())),
+            Self::Number(value) => SQLChunk::Number(value),
+            Self::Param(param) => SQLChunk::Param(param.into_owned()),
+            Self::Table(table) => SQLChunk::Table(table),
+            Self::Column(column) => SQLChunk::Column(column),
         }
     }
 }

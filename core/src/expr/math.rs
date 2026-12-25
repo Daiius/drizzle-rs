@@ -226,7 +226,7 @@ impl RoundingPolicy<MySQLDialect> for MyDecimal {
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(abs(users.score).sql(), r#"ABS ("users"."score")"#);
+/// assert_eq!(abs(users.score).sql(), r#"ABS("users"."score")"#);
 /// ```
 ///
 /// # Type safety
@@ -253,7 +253,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: Numeric,
 {
-    SQLExpr::new(SQL::func("ABS", expr.into_sql()))
+    SQLExpr::new(SQL::func("ABS", expr.into_expr_sql()))
 }
 
 // =============================================================================
@@ -281,7 +281,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(round(users.score).sql(), r#"ROUND ("users"."score")"#);
+/// assert_eq!(round(users.score).sql(), r#"ROUND("users"."score")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn round<'a, V, E>(
@@ -302,7 +302,7 @@ where
     SQLExpr::new(
         <E::SQLType as RoundingPolicy<V::DialectMarker>>::coerce_result(SQL::func(
             "ROUND",
-            expr.into_sql(),
+            expr.into_expr_sql(),
         )),
     )
 }
@@ -328,7 +328,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(round_to(users.score, 2).sql(), r#"ROUND ("users"."score", ?)"#);
+/// assert_eq!(round_to(users.score, 2).sql(), r#"ROUND("users"."score", ?)"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn round_to<'a, V, E, P>(
@@ -353,9 +353,11 @@ where
     SQLExpr::new(
         <E::SQLType as RoundingPolicy<V::DialectMarker>>::coerce_result(SQL::func(
             "ROUND",
-            <E::SQLType as RoundingPolicy<V::DialectMarker>>::precision_operand(expr.into_sql())
-                .push(Token::COMMA)
-                .append(precision.into_sql()),
+            <E::SQLType as RoundingPolicy<V::DialectMarker>>::precision_operand(
+                expr.into_expr_sql(),
+            )
+            .push(Token::COMMA)
+            .append(precision.into_expr_sql()),
         )),
     )
 }
@@ -382,7 +384,7 @@ where
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// assert_eq!(
 ///     ceil(users.score).sql(),
-///     r#"CAST (CEIL ("users"."score") AS DOUBLE PRECISION)"#
+///     r#"CAST(CEIL("users"."score") AS DOUBLE PRECISION)"#
 /// );
 /// ```
 #[allow(clippy::type_complexity)]
@@ -405,7 +407,7 @@ where
     SQLExpr::new(
         <E::SQLType as RoundingPolicy<V::DialectMarker>>::coerce_result(SQL::func(
             "CEIL",
-            expr.into_sql(),
+            expr.into_expr_sql(),
         )),
     )
 }
@@ -432,7 +434,7 @@ where
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// assert_eq!(
 ///     floor(users.score).sql(),
-///     r#"CAST (FLOOR ("users"."score") AS DOUBLE PRECISION)"#
+///     r#"CAST(FLOOR("users"."score") AS DOUBLE PRECISION)"#
 /// );
 /// ```
 #[allow(clippy::type_complexity)]
@@ -455,7 +457,7 @@ where
     SQLExpr::new(
         <E::SQLType as RoundingPolicy<V::DialectMarker>>::coerce_result(SQL::func(
             "FLOOR",
-            expr.into_sql(),
+            expr.into_expr_sql(),
         )),
     )
 }
@@ -483,7 +485,7 @@ where
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// assert_eq!(
 ///     trunc(users.score).sql(),
-///     r#"CAST (TRUNC ("users"."score") AS DOUBLE PRECISION)"#
+///     r#"CAST(TRUNC("users"."score") AS DOUBLE PRECISION)"#
 /// );
 /// ```
 #[allow(clippy::type_complexity)]
@@ -503,7 +505,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: RoundingPolicy<V::DialectMarker>,
 {
-    let expr = expr.into_sql();
+    let expr = expr.into_expr_sql();
     let truncated = match V::DIALECT {
         Dialect::MySQL => SQL::func("TRUNCATE", expr.push(Token::COMMA).append(SQL::raw("0"))),
         Dialect::SQLite | Dialect::PostgreSQL => SQL::func("TRUNC", expr),
@@ -538,7 +540,7 @@ where
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// assert_eq!(
 ///     sqrt(users.score).sql(),
-///     r#"CAST (SQRT ("users"."score") AS DOUBLE PRECISION)"#
+///     r#"CAST(SQRT("users"."score") AS DOUBLE PRECISION)"#
 /// );
 /// ```
 #[allow(clippy::type_complexity)]
@@ -558,7 +560,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: Numeric,
 {
-    SQLExpr::new(pg_double(SQL::func("SQRT", expr.into_sql())))
+    SQLExpr::new(pg_double(SQL::func("SQRT", expr.into_expr_sql())))
 }
 
 /// `base` raised to `exponent` (`POWER`).
@@ -582,7 +584,7 @@ where
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// assert_eq!(
 ///     power(users.age, 2).sql(),
-///     r#"CAST (POWER ("users"."age", $1) AS DOUBLE PRECISION)"#
+///     r#"CAST(POWER("users"."age", $1) AS DOUBLE PRECISION)"#
 /// );
 /// ```
 #[allow(clippy::type_complexity)]
@@ -608,9 +610,9 @@ where
 {
     SQLExpr::new(pg_double(SQL::func(
         "POWER",
-        base.into_sql()
+        base.into_expr_sql()
             .push(Token::COMMA)
-            .append(exponent.into_sql()),
+            .append(exponent.into_expr_sql()),
     )))
 }
 
@@ -639,7 +641,7 @@ where
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// assert_eq!(
 ///     exp(users.score).sql(),
-///     r#"CAST (EXP ("users"."score") AS DOUBLE PRECISION)"#
+///     r#"CAST(EXP("users"."score") AS DOUBLE PRECISION)"#
 /// );
 /// ```
 #[allow(clippy::type_complexity)]
@@ -652,7 +654,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: Numeric,
 {
-    SQLExpr::new(pg_double(SQL::func("EXP", expr.into_sql())))
+    SQLExpr::new(pg_double(SQL::func("EXP", expr.into_expr_sql())))
 }
 
 /// Natural logarithm (`LN`).
@@ -679,7 +681,7 @@ where
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// assert_eq!(
 ///     ln(users.score).sql(),
-///     r#"CAST (LN ("users"."score") AS DOUBLE PRECISION)"#
+///     r#"CAST(LN("users"."score") AS DOUBLE PRECISION)"#
 /// );
 /// ```
 #[allow(clippy::type_complexity)]
@@ -699,7 +701,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: Numeric,
 {
-    SQLExpr::new(pg_double(SQL::func("LN", expr.into_sql())))
+    SQLExpr::new(pg_double(SQL::func("LN", expr.into_expr_sql())))
 }
 
 /// Base-10 logarithm (`LOG10`).
@@ -726,7 +728,7 @@ where
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// assert_eq!(
 ///     log10(users.score).sql(),
-///     r#"CAST (LOG10 ("users"."score") AS DOUBLE PRECISION)"#
+///     r#"CAST(LOG10("users"."score") AS DOUBLE PRECISION)"#
 /// );
 /// ```
 #[allow(clippy::type_complexity)]
@@ -746,7 +748,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: Numeric,
 {
-    SQLExpr::new(pg_double(SQL::func("LOG10", expr.into_sql())))
+    SQLExpr::new(pg_double(SQL::func("LOG10", expr.into_expr_sql())))
 }
 
 /// Logarithm of `value` in base `base` (`LOG(base, value)`).
@@ -773,7 +775,7 @@ where
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
 /// assert_eq!(
 ///     log(2, users.score).sql(),
-///     r#"CAST (LOG (CAST ($1 AS NUMERIC), CAST ("users"."score" AS NUMERIC)) AS DOUBLE PRECISION)"#
+///     r#"CAST(LOG(CAST($1 AS NUMERIC), CAST("users"."score" AS NUMERIC)) AS DOUBLE PRECISION)"#
 /// );
 /// ```
 #[allow(clippy::type_complexity)]
@@ -799,7 +801,7 @@ where
     E2::SQLType: Numeric,
     E2::Nullable: Nullability,
 {
-    let (base, value) = (base.into_sql(), value.into_sql());
+    let (base, value) = (base.into_expr_sql(), value.into_expr_sql());
     // PostgreSQL only defines the two-argument LOG for NUMERIC operands.
     let (base, value) = match V::DIALECT {
         Dialect::PostgreSQL => (pg_cast(base, "NUMERIC"), pg_cast(value, "NUMERIC")),
@@ -835,7 +837,7 @@ where
 /// # type Int = <D as DialectTypes>::Int; type Text = <D as DialectTypes>::Text; type Real = <D as DialectTypes>::Double;
 /// # struct Users { id: C<Int>, age: C<Int>, name: C<Text>, email: C<Text, Null>, score: C<Real, Null>, active: C<<D as DialectTypes>::Bool>, created_at: C<<D as DialectTypes>::Timestamp> }
 /// # let users = Users { id: col("id"), age: col("age"), name: col("name"), email: col("email"), score: col("score"), active: col("active"), created_at: col("created_at") };
-/// assert_eq!(sign(users.score).sql(), r#"SIGN ("users"."score")"#);
+/// assert_eq!(sign(users.score).sql(), r#"SIGN("users"."score")"#);
 /// ```
 #[allow(clippy::type_complexity)]
 pub fn sign<'a, V, E>(
@@ -846,7 +848,7 @@ where
     E: Expr<'a, V>,
     E::SQLType: Numeric,
 {
-    SQLExpr::new(pg_double(SQL::func("SIGN", expr.into_sql())))
+    SQLExpr::new(pg_double(SQL::func("SIGN", expr.into_expr_sql())))
 }
 
 /// Remainder of a division, rendered with the `%` operator.
@@ -1015,5 +1017,5 @@ where
     E: Expr<'a, V>,
     E::SQLType: Numeric,
 {
-    SQLExpr::new(SQL::func("LOG2", expr.into_sql()))
+    SQLExpr::new(SQL::func("LOG2", expr.into_expr_sql()))
 }

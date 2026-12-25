@@ -177,7 +177,8 @@ impl<'a, V: SQLParam, T, Rels, Cols, Ord, Lim>
     ) -> QueryBuilder<'a, V, T, Rels, Cols, Clauses<HasWhere, Ord, Lim>>
     where
         E: crate::expr::Expr<'a, V>,
-        E::Sources: crate::scope::SourcesIn<crate::Cons<T, crate::Nil>, ScopeProof>,
+        E::Sources: crate::scope::RowSources
+            + crate::scope::SourcesIn<crate::Cons<T, crate::Nil>, ScopeProof>,
         E::SQLType: crate::types::BooleanLike,
         V: 'a,
     {
@@ -208,7 +209,8 @@ impl<'a, V: SQLParam, T, Rels, Cols, W, Lim>
     ) -> QueryBuilder<'a, V, T, Rels, Cols, Clauses<W, HasOrderBy, Lim>>
     where
         E: crate::traits::ToSQL<'a, V> + crate::expr::ExprSources,
-        E::Sources: crate::scope::SourcesIn<crate::Cons<T, crate::Nil>, ScopeProof>,
+        E::Sources: crate::scope::NoAggregates
+            + crate::scope::SourcesIn<crate::Cons<T, crate::Nil>, ScopeProof>,
         V: 'a,
     {
         QueryBuilder {
@@ -441,6 +443,8 @@ pub trait QueryTable {
     type Select;
     /// The partial select model type (all fields `Option<T>`).
     type PartialSelect;
+    /// The argument of `.columns(...)`, with a method for each column.
+    type ColumnSelector: IntoColumnSelection + Default;
     /// The unqualified SQL table name.
     const TABLE_NAME: &'static str;
     /// The optional schema/database namespace.
@@ -451,8 +455,7 @@ pub trait QueryTable {
     ///
     /// Keeping the namespace separate from the name lets renderers quote each
     /// identifier independently instead of treating `schema.table` as one
-    /// identifier. The default preserves manual implementations of the older
-    /// `TABLE_NAME` and `COLUMN_NAMES` contract.
+    /// identifier.
     const TABLE: crate::TableSqlRef = crate::TableSqlRef {
         schema: Self::TABLE_SCHEMA,
         name: Self::TABLE_NAME,
@@ -469,25 +472,10 @@ pub trait QueryTable {
     /// relational JSON object.
     #[doc(hidden)]
     const JSON_PROJECTIONS: &'static [JsonColumnProjection] = &[];
-}
 
-#[cfg(test)]
-mod tests {
-    use super::QueryTable;
-
-    struct LegacyManualTable;
-
-    impl QueryTable for LegacyManualTable {
-        type Select = ();
-        type PartialSelect = ();
-        const TABLE_NAME: &'static str = "legacy";
-        const COLUMN_NAMES: &'static [&'static str] = &["id"];
-    }
-
-    #[test]
-    fn structured_table_identity_defaults_from_legacy_constants() {
-        assert_eq!(LegacyManualTable::TABLE.schema, None);
-        assert_eq!(LegacyManualTable::TABLE.name, "legacy");
-        assert_eq!(LegacyManualTable::TABLE.column_names, ["id"]);
+    /// Chooses the columns that a relational query loads:
+    /// `users.columns().id().name()`.
+    fn columns(&self) -> Self::ColumnSelector {
+        Self::ColumnSelector::default()
     }
 }

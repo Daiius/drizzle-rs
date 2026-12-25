@@ -7,12 +7,13 @@
 use drizzle_core::error::DrizzleError;
 use drizzle_core::expr::{Expr, NonNull, Nullability, Scalar};
 use drizzle_core::json::{Json, JsonColumnOperand, JsonColumnValue};
+use drizzle_core::model::ColumnValue;
 use drizzle_core::types::DataType;
 use drizzle_core::{FromDrizzleRow, SQL, SQLParam, ToSQL, Token};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::{MySQLInsertValue, MySQLUpdateValue, MySQLValue, OwnedMySQLValue, ValueWrapper};
+use super::{MySQLInsertValue, MySQLUpdateValue, MySQLValue};
 use crate::driver::{MySQLRow, MySQLRowAccess};
 use crate::prelude::*;
 use crate::traits::DrizzleMySQLColumn;
@@ -47,8 +48,8 @@ impl<T: Serialize + DeserializeOwned> DrizzleMySQLColumn for Json<T> {
         json_bytes(self)
     }
 
-    fn encode_owned(self) -> OwnedMySQLValue {
-        OwnedMySQLValue::Bytes(self.encode_json_bytes())
+    fn encode_owned(self) -> MySQLValue<'static> {
+        MySQLValue::from(self.encode_json_bytes())
     }
 }
 
@@ -88,37 +89,31 @@ impl<'a, T: Serialize> Expr<'a, MySQLValue<'a>> for Json<T> {
     type Aggregate = Scalar;
 }
 
-impl<'a, T: Serialize> JsonColumnValue<T> for MySQLInsertValue<'a, MySQLValue<'a>, T> {
-    fn from_json(value: Json<T>) -> Self {
-        Self::Value(ValueWrapper::<MySQLValue<'a>, T>::new(SQL::param(
-            json_bytes(&value),
-        )))
-    }
+macro_rules! json_columns {
+    ($($Model:ident)*) => {$(
+        impl<'a, T, Target, TargetNull> JsonColumnValue<T>
+            for $Model<'a, MySQLValue<'a>, T, Target, TargetNull>
+        where
+            T: Serialize,
+            Target: DataType,
+            TargetNull: Nullability,
+        {
+            fn from_json(value: Json<T>) -> Self {
+                Self::Value(ColumnValue::param(json_bytes(&value)))
+            }
+        }
+
+        impl<V, T, Target, TargetNull> JsonColumnOperand for $Model<'_, V, T, Target, TargetNull>
+        where
+            V: SQLParam,
+            Target: DataType,
+            TargetNull: Nullability,
+        {
+        }
+    )*};
 }
 
-impl<'a, T, Target, TargetNull> JsonColumnValue<T>
-    for MySQLUpdateValue<'a, MySQLValue<'a>, T, Target, TargetNull>
-where
-    T: Serialize,
-    Target: DataType,
-    TargetNull: Nullability,
-{
-    fn from_json(value: Json<T>) -> Self {
-        Self::Value(ValueWrapper::<MySQLValue<'a>, T>::new(SQL::param(
-            json_bytes(&value),
-        )))
-    }
-}
-
-impl<V: SQLParam, T> JsonColumnOperand for MySQLInsertValue<'_, V, T> {}
-
-impl<V, T, Target, TargetNull> JsonColumnOperand for MySQLUpdateValue<'_, V, T, Target, TargetNull>
-where
-    V: SQLParam,
-    Target: DataType,
-    TargetNull: Nullability,
-{
-}
+json_columns!(MySQLInsertValue MySQLUpdateValue);
 
 #[cfg(test)]
 mod tests {

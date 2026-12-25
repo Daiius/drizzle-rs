@@ -142,11 +142,11 @@ fn test_table_generation() {
 #[test]
 fn repr_enum_without_column_marker_uses_integer_ddl_in_multiple_tables() {
     assert!(
-        PrimaryJob::create_table_sql().contains("`status` INTEGER NOT NULL"),
+        PrimaryJob::ddl_sql().contains("`status` INTEGER NOT NULL"),
         "primary table must use the enum's INTEGER storage authority"
     );
     assert!(
-        SecondaryJob::create_table_sql().contains("`status` INTEGER NOT NULL"),
+        SecondaryJob::ddl_sql().contains("`status` INTEGER NOT NULL"),
         "secondary table must use the same enum's INTEGER storage authority"
     );
     assert_eq!(
@@ -295,6 +295,22 @@ fn test_enum_database_roundtrip(db: &mut TestDb<Schema>) {
     assert_eq!(admin_users.len(), 1);
     assert_eq!(admin_users[0].name, "admin_user");
 
+    // An enum value is an expression too.
+    let others: Vec<(String, String)> = db
+        .select((
+            user_account.name,
+            case()
+                .when(eq(UserRole::Admin, user_account.role), UserRole::Guest)
+                .r#else(user_account.role),
+        ))
+        .from(user_account)
+        .r#where(eq(
+            coalesce(user_account.role, UserRole::Member),
+            UserRole::Admin,
+        ))
+        .all();
+    assert_eq!(others, [("admin_user".to_string(), "Guest".to_string())]);
+
     // Test filtering by integer enum
     let suspended_users: Vec<UserAccountResult> = db
         .select((
@@ -402,5 +418,5 @@ fn column_type_does_not_take_the_name_of_its_enum(db: &mut TestDb<UserSchema>) {
     assert_eq!(rows[0].role, UserRole::Admin);
 
     let column: user::Role = user.role;
-    assert_eq!(column, user::Role);
+    assert_eq!(column, User::role);
 }

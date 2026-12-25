@@ -124,30 +124,30 @@
 //!
 //! # Statement caching
 //!
-//! The builder paths here deliberately call [`Connection::prepare`], not
-//! `prepare_cached`, and that is not an oversight.
+//! Queries run through rusqlite's statement cache
+//! ([`Connection::prepare_cached`]), so SQLite parses and plans a query the
+//! first time only. For a lookup by primary key that is most of the work.
 //!
-//! Unlike the network drivers, where preparing costs a server round trip,
-//! `sqlite3_prepare_v2` is an in-process C call against an already-open
-//! database. Caching was measured on this driver and came out
-//! **net-neutral to negative**: the hash lookup and the `RefCell` bookkeeping
-//! that `prepare_cached` adds cost about as much as the prepare it avoids,
-//! even on the warm path, while pinning statements alive for the connection's
-//! lifetime. See the `sqlite-stmt-cache-neutral` note in the project's
-//! benchmark records.
+//! The cache keeps the last 16 statements of a connection. An application
+//! that runs more distinct queries than that gains from a larger one, and one
+//! that seldom repeats a query can turn it off by setting it to 0:
 //!
-//! Do not wire `prepare_cached` into these paths without a fresh measurement
-//! showing a win. The explicit `.prepare()` API
-//! does use `prepare_cached`, because there the caller has already declared
-//! that one statement is going to be reused many times.
+//! ```
+//! # use drizzle::sqlite::rusqlite::Drizzle;
+//! # fn main() -> drizzle::Result<()> {
+//! let conn = ::rusqlite::Connection::open_in_memory()?;
+//! conn.set_prepared_statement_cache_capacity(128);
+//! # let (db, ()) = Drizzle::new(conn);
+//! # Ok(()) }
+//! ```
 
 pub(crate) mod prepared;
+pub(crate) mod run;
 
-use drizzle_core::error::{DrizzleError, QueryContext, ResultExt};
+use drizzle_core::error::DrizzleError;
 use drizzle_core::prepared::prepare_render;
-use drizzle_core::traits::ToSQL;
 use drizzle_sqlite::values::SQLiteValue;
-use rusqlite::{Connection, OptionalExtension as _, params_from_iter};
+use rusqlite::Connection;
 
 use drizzle_sqlite::builder::{self, QueryBuilder};
 
@@ -163,222 +163,52 @@ pub type Drizzle<Schema = ()> = common::Drizzle<Connection, Schema>;
 /// A query attached to a [`Drizzle`] handle, ready to run with `.execute()`,
 /// `.all()`, `.get()`, or `.rows()`.
 pub type DrizzleBuilder<'a, Schema, Builder, State> =
-    common::DrizzleBuilder<'a, common::Drizzle<Connection, Schema>, Schema, Builder, State>;
-
-crate::drizzle_prepare_impl!();
-
-/// Runs a prepared statement and returns the number of rows it changed.
-///
-/// A statement with a `RETURNING` clause returns rows, which rusqlite's
-/// `execute` rejects after SQLite has already applied the change. It is
-/// stepped to completion instead; the rows it returned are the rows it
-/// changed.
-pub(crate) fn run_statement<P: rusqlite::Params>(
-    statement: &mut rusqlite::Statement<'_>,
-    params: P,
-) -> rusqlite::Result<u64> {
-    if statement.column_count() == 0 {
-        // A row count fits in u64 on every target.
-        return statement.execute(params).map(|changed| changed as u64);
-    }
-    let mut rows = statement.query(params)?;
-    let mut changed = 0;
-    while rows.next()?.is_some() {
-        changed += 1;
-    }
-    Ok(changed)
-}
-
-/// Runs `sql` and returns the number of rows it changed (see
-/// [`run_statement`]). Statements without a `RETURNING` clause keep
-/// rusqlite's `execute`, which also rejects trailing statements.
-pub(crate) fn execute_sql<P: rusqlite::Params>(
-    conn: &Connection,
-    sql: &str,
-    params: P,
-    returns_rows: bool,
-) -> rusqlite::Result<u64> {
-    if returns_rows {
-        run_statement(&mut conn.prepare(sql)?, params)
-    } else {
-        // A row count fits in u64 on every target.
-        conn.execute(sql, params).map(|changed| changed as u64)
-    }
-}
+    common::DrizzleBuilder<'a, &'a common::Drizzle<Connection, Schema>, Schema, Builder, State>;
 
 impl<Schema> common::Drizzle<Connection, Schema> {
-    /// Runs any SQL value, such as a raw [`sql!`](crate::sql) fragment, and
-    /// returns the number of rows it changed.
-    ///
-    /// Prefer the builder's own `.execute()`. This method takes anything that
-    /// renders to SQL, so it skips the builder's compile-time checks.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[cfg(feature = "rusqlite")]
-    /// # fn main() -> drizzle::Result<()> {
-    /// use drizzle::sqlite::rusqlite::Drizzle;
-    ///
-    /// let (db, ()) = Drizzle::new(rusqlite::Connection::open_in_memory()?);
-    /// db.execute(drizzle::sql!("CREATE TABLE notes (body TEXT)"))?;
-    /// let inserted = db.execute(drizzle::sql!("INSERT INTO notes VALUES ('hi')"))?;
-    /// assert_eq!(inserted, 1);
-    /// # Ok(())
-    /// # }
-    /// # #[cfg(not(feature = "rusqlite"))]
-    /// # fn main() {}
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when SQLite cannot prepare or run the statement. The
-    /// error carries the SQL and its parameters, as the builder's do
-    /// ([`DrizzleError::QueryFailed`]).
-    pub fn execute<'a, T>(&'a self, query: T) -> drizzle_core::error::Result<u64>
-    where
-        T: ToSQL<'a, SQLiteValue<'a>>,
-    {
-        #[cfg(feature = "profiling")]
-        drizzle_core::drizzle_profile_scope!("sqlite.rusqlite", "drizzle.execute");
-        let query = query.to_sql();
-        #[cfg(feature = "profiling")]
-        drizzle_core::drizzle_profile_scope!("sqlite.rusqlite", "drizzle.execute.build");
-        let (sql_str, params) = query.build();
-        drizzle_core::drizzle_trace_query!(&sql_str, params.len());
-
-        execute_sql(
-            &self.conn,
-            &sql_str,
-            params_from_iter(params.iter().copied()),
-            query.has_returning(),
-        )
-        .with_query(|| QueryContext::new(&sql_str, &params))
+    crate::builder::run::statement_methods! {
+        SQLiteValue, for<'r> &'r ::rusqlite::Row<'r>;
+        /// # Examples
+        ///
+        /// ```
+        /// # #[cfg(feature = "rusqlite")]
+        /// # fn main() -> drizzle::Result<()> {
+        /// use drizzle::sqlite::rusqlite::Drizzle;
+        ///
+        /// let (db, ()) = Drizzle::new(rusqlite::Connection::open_in_memory()?);
+        /// db.execute(drizzle::sql!("CREATE TABLE notes (body TEXT)"))?;
+        /// let inserted = db.execute(drizzle::sql!("INSERT INTO notes VALUES ('hi')"))?;
+        /// assert_eq!(inserted, 1);
+        /// # Ok(())
+        /// # }
+        /// # #[cfg(not(feature = "rusqlite"))]
+        /// # fn main() {}
+        /// ```
+        execute;
+        /// # Examples
+        ///
+        /// ```
+        /// # #[cfg(feature = "rusqlite")]
+        /// # fn main() -> drizzle::Result<()> {
+        /// # mod app { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/readme/sqlite.rs")); }
+        /// # use app::*;
+        /// # let (db, Schema { users, .. }) = app::database()?;
+        /// let everyone: Vec<SelectUsers> = db.all(drizzle::sql!("SELECT * FROM {users}"))?;
+        /// assert_eq!(everyone.len(), 3);
+        /// # Ok(())
+        /// # }
+        /// # #[cfg(not(feature = "rusqlite"))]
+        /// # fn main() {}
+        /// ```
+        all;
+        /// Every row is fetched and decoded before this returns.
+        rows;
+        /// Rows after the first are ignored; add `.limit(1)` to a query that could
+        /// match many.
+        get;
     }
 
-    /// Runs any SQL value and collects its rows into `C` (for example
-    /// `Vec<R>`).
-    ///
-    /// Each row is decoded with `R: TryFrom<&rusqlite::Row>`, which the
-    /// generated `Select*` models and [`SQLiteFromRow`](crate::sqlite::SQLiteFromRow)
-    /// types implement. Prefer the builder's own `.all()`: this method skips
-    /// its compile-time scope and `NULL` checks.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[cfg(feature = "rusqlite")]
-    /// # fn main() -> drizzle::Result<()> {
-    /// # mod app { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/readme/sqlite.rs")); }
-    /// # use app::*;
-    /// # let (db, Schema { users, .. }) = app::database()?;
-    /// let everyone: Vec<SelectUsers> = db.all(drizzle::sql!("SELECT * FROM {users}"))?;
-    /// assert_eq!(everyone.len(), 3);
-    /// # Ok(())
-    /// # }
-    /// # #[cfg(not(feature = "rusqlite"))]
-    /// # fn main() {}
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when SQLite cannot prepare or run the query, or when a
-    /// row cannot be decoded into `R`.
-    pub fn all<'a, T, R, C>(&'a self, query: T) -> drizzle_core::error::Result<C>
-    where
-        R: for<'r> TryFrom<&'r ::rusqlite::Row<'r>>,
-        for<'r> <R as TryFrom<&'r ::rusqlite::Row<'r>>>::Error:
-            Into<drizzle_core::error::DrizzleError>,
-        T: ToSQL<'a, SQLiteValue<'a>>,
-        C: std::iter::FromIterator<R>,
-    {
-        self.rows(query)?
-            .collect::<drizzle_core::error::Result<C>>()
-    }
-
-    /// Runs any SQL value and returns an iterator over its rows decoded into
-    /// `R`.
-    ///
-    /// Every row is fetched and decoded before this returns. Like
-    /// [`all`](Self::all), this skips the builder's compile-time checks.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when SQLite cannot prepare or run the query, or when a
-    /// row cannot be decoded into `R`.
-    pub fn rows<'a, T, R>(&'a self, query: T) -> drizzle_core::error::Result<Rows<R>>
-    where
-        R: for<'r> TryFrom<&'r ::rusqlite::Row<'r>>,
-        for<'r> <R as TryFrom<&'r ::rusqlite::Row<'r>>>::Error:
-            Into<drizzle_core::error::DrizzleError>,
-        T: ToSQL<'a, SQLiteValue<'a>>,
-    {
-        #[cfg(feature = "profiling")]
-        drizzle_core::drizzle_profile_scope!("sqlite.rusqlite", "drizzle.all");
-        let sql = query.to_sql();
-        #[cfg(feature = "profiling")]
-        drizzle_core::drizzle_profile_scope!("sqlite.rusqlite", "drizzle.all.build");
-        let (sql_str, params) = sql.build();
-        drizzle_core::drizzle_trace_query!(&sql_str, params.len());
-
-        let mut stmt = self
-            .conn
-            .prepare(&sql_str)
-            .with_query(|| QueryContext::new(&sql_str, &params))?;
-
-        let mut rows = stmt
-            .query_and_then(params_from_iter(params.iter().copied()), |row| {
-                R::try_from(row).map_err(Into::into)
-            })
-            .with_query(|| QueryContext::new(&sql_str, &params))?;
-
-        let (lower, _) = rows.size_hint();
-        let mut decoded = Vec::with_capacity(lower);
-        for row in rows {
-            decoded.push(row?);
-        }
-
-        Ok(Rows::new(decoded))
-    }
-
-    /// Runs any SQL value and decodes its first row into `R`.
-    ///
-    /// Like [`all`](Self::all), this skips the builder's compile-time checks.
-    ///
-    /// Returns `None` when no row matches.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error
-    /// when SQLite cannot prepare or run the query, or when the row cannot be
-    /// decoded into `R`.
-    pub fn get<'a, T, R>(&'a self, query: T) -> drizzle_core::error::Result<Option<R>>
-    where
-        R: for<'r> TryFrom<&'r rusqlite::Row<'r>>,
-        for<'r> <R as TryFrom<&'r rusqlite::Row<'r>>>::Error:
-            Into<drizzle_core::error::DrizzleError>,
-        T: ToSQL<'a, SQLiteValue<'a>>,
-    {
-        #[cfg(feature = "profiling")]
-        drizzle_core::drizzle_profile_scope!("sqlite.rusqlite", "drizzle.get");
-        let sql = query.to_sql();
-        #[cfg(feature = "profiling")]
-        drizzle_core::drizzle_profile_scope!("sqlite.rusqlite", "drizzle.get.build");
-        let (sql_str, params) = sql.build();
-        drizzle_core::drizzle_trace_query!(&sql_str, params.len());
-
-        let mut stmt = self
-            .conn
-            .prepare(&sql_str)
-            .with_query(|| QueryContext::new(&sql_str, &params))?;
-
-        stmt.query_row(params_from_iter(params.iter().copied()), |row| {
-            Ok(R::try_from(row).map_err(Into::into))
-        })
-        .optional()
-        .with_query(|| QueryContext::new(&sql_str, &params))?
-        .transpose()
-    }
+    crate::builder::sqlite::common::sqlite_pragma_method!(handle [] []);
 
     fn start(
         &mut self,
@@ -469,7 +299,7 @@ impl<Schema> common::Drizzle<Connection, Schema> {
 
 impl<Schema> common::Drizzle<Connection, Schema>
 where
-    Schema: drizzle_core::traits::SQLSchemaImpl + Default,
+    Schema: drizzle_migrations::Schema,
 {
     /// Creates every table, index, and view in the schema.
     ///
@@ -481,8 +311,7 @@ where
     ///
     /// Returns an error when SQLite rejects one of the statements.
     pub fn create(&self) -> drizzle_core::error::Result<()> {
-        let schema = Schema::default();
-        let statements: Vec<_> = schema.create_statements()?.collect();
+        let statements = crate::builder::create_statements::<Schema>()?;
         if !statements.is_empty() {
             let batch_sql = statements.join(";");
             self.conn.execute_batch(&batch_sql)?;
@@ -620,11 +449,7 @@ impl<Schema> common::Drizzle<Connection, Schema> {
                 let execution = migration
                     .sqlite_execution()
                     .map_err(|error| DrizzleError::Other(error.to_string().into()))?;
-                for stmt in execution.statements() {
-                    if !stmt.trim().is_empty() {
-                        self.conn.execute(stmt, [])?;
-                    }
-                }
+                run_sqlite_statements(&self.conn, execution)?;
                 self.conn
                     .execute(&set.record_migration_sql(migration), [])?;
                 applied.push(migration.tag().to_string());
@@ -696,6 +521,46 @@ fn set_sqlite_foreign_keys(
     Ok(())
 }
 
+/// Runs a migration's statements in the open transaction, keeping the
+/// triggers its table rebuilds would lose.
+fn run_sqlite_statements(
+    conn: &rusqlite::Connection,
+    execution: drizzle_migrations::SqliteMigrationExecution<'_>,
+) -> drizzle_core::error::Result<()> {
+    let guard = execution.trigger_guard();
+    let mut restores = Vec::new();
+    for (index, statement) in execution.statements().enumerate() {
+        if let Some(guard) = guard.as_ref().filter(|guard| guard.index() == index) {
+            let saved = guard.save(&live_triggers(conn)?);
+            for statement in &saved.drops {
+                conn.execute(statement, [])?;
+            }
+            restores = saved.restores;
+        }
+        if !statement.trim().is_empty() {
+            conn.execute(statement, [])?;
+        }
+    }
+    for statement in &restores {
+        conn.execute(statement, [])?;
+    }
+    Ok(())
+}
+
+fn live_triggers(
+    conn: &rusqlite::Connection,
+) -> drizzle_core::error::Result<Vec<drizzle_migrations::sqlite::triggers::LiveTrigger>> {
+    let mut statement = conn.prepare(drizzle_migrations::sqlite::triggers::TRIGGERS_QUERY)?;
+    let rows = statement.query_map([], |row| {
+        Ok(drizzle_migrations::sqlite::triggers::LiveTrigger {
+            name: row.get(0)?,
+            table: row.get(1)?,
+            sql: row.get(2)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 #[cfg_attr(
     feature = "schemata",
     schemata_macro::mutate("drizzle::rusqlite::verify_sqlite_foreign_keys")
@@ -762,8 +627,7 @@ fn repair_dirty_migrations(
         .map_err(migrator_error)?
     {
         let catalog = introspect_catalog(conn)?;
-        let plan =
-            drizzle_migrations::repair::plan(drizzle_types::Dialect::SQLite, migration, &catalog);
+        let plan = drizzle_migrations::repair::plan(migration, &catalog);
         for statement in plan.into_executable(&table_ident).map_err(migrator_error)? {
             conn.execute(&statement, [])?;
         }
@@ -1098,12 +962,7 @@ impl<Schema> common::Drizzle<Connection, Schema> {
 
         let result = (|| -> drizzle_core::error::Result<()> {
             self.conn.execute("BEGIN IMMEDIATE", [])?;
-            for statement in execution
-                .statements()
-                .filter(|statement| !statement.trim().is_empty())
-            {
-                self.conn.execute(statement, [])?;
-            }
+            run_sqlite_statements(&self.conn, execution)?;
             if execution.suspends_foreign_keys() {
                 verify_sqlite_foreign_keys(&self.conn)?;
             }
@@ -1126,363 +985,32 @@ impl<Schema> common::Drizzle<Connection, Schema> {
     }
 }
 
-// =============================================================================
-// Query API: find_many / find_first
-// =============================================================================
-
 #[cfg(feature = "query")]
-use drizzle_core::query::DeserializeStore as _;
-#[cfg(feature = "query")]
-use drizzle_core::query::FromJsonObject as _;
-
-#[cfg(feature = "query")]
-impl common::private::Sealed for Connection {}
+use crate::builder::relational::{DecodeRow, Loaded, PositionalRow, TryIntoSelect};
 
 // Positional rows: base columns decode via `TryFrom<&Row>` by index.
 #[cfg(feature = "query")]
-impl common::QueryRowFormat for Connection {
-    const WRAP_BASE_JSON: bool = false;
-}
+impl common::QueryRowFormat for Connection {}
 
-/// Runs an `AllColumns` relational query on `conn` and decodes every row.
-///
-/// Shared by the `&Drizzle` and `&Transaction` runner impls (a
-/// `rusqlite::Transaction` derefs to `Connection`).
 #[cfg(feature = "query")]
-pub(crate) fn relational_find_many<'a, T, Rels, Cl>(
-    conn: &Connection,
-    builder: drizzle_core::query::QueryBuilder<
-        'a,
-        SQLiteValue<'a>,
-        T,
-        Rels,
-        drizzle_core::query::AllColumns,
-        Cl,
-    >,
-) -> drizzle_core::error::Result<
-    Vec<<Rels as drizzle_core::query::BuildRow<<T as drizzle_core::query::QueryTable>::Select>>::Row>,
->
-where
-    T: drizzle_core::query::QueryTable,
-    <T as drizzle_core::query::QueryTable>::Select: for<'r> TryFrom<&'r ::rusqlite::Row<'r>>,
-    for<'r> <<T as drizzle_core::query::QueryTable>::Select as TryFrom<&'r ::rusqlite::Row<'r>>>::Error:
-        Into<drizzle_core::error::DrizzleError>,
-    Rels: drizzle_core::query::BuildRow<<T as drizzle_core::query::QueryTable>::Select>
-        + drizzle_core::query::RenderRelations<'a, SQLiteValue<'a>>,
-    <Rels as drizzle_core::query::BuildStore>::Store: drizzle_core::query::DeserializeStore,
-{
-    let num_base_cols = T::COLUMN_NAMES.len();
-
-    let mut rendered = Vec::new();
-    builder.relations.render_into(&mut rendered);
-    let query_sql = drizzle_core::query::build_query_sql(
-        T::TABLE,
-        T::COLUMN_NAMES,
-        T::BLOB_COLUMNS,
-        T::JSON_PROJECTIONS,
-        rendered,
-        builder.where_sql,
-        builder.order_by_sql,
-        builder.limit,
-        builder.offset,
-        false,
-    );
-    let (sql, bind_params) = query_sql.build();
-
-    drizzle_core::drizzle_trace_query!(&sql, bind_params.len());
-
-    let mut stmt = conn
-        .prepare(&sql)
-        .with_query(|| QueryContext::new(&sql, &bind_params))?;
-    let mut raw_rows = stmt
-        .query(params_from_iter(bind_params.iter().copied()))
-        .with_query(|| QueryContext::new(&sql, &bind_params))?;
-    let mut results = Vec::new();
-
-    while let Some(row) = raw_rows
-        .next()
-        .with_query(|| QueryContext::new(&sql, &bind_params))?
-    {
-        let base =
-            <T as drizzle_core::query::QueryTable>::Select::try_from(row).map_err(Into::into)?;
-
-        let mut rel_col = num_base_cols;
-        let mut next_rel = || {
-            let json: Option<String> = row
-                .get(rel_col)
-                .map_err(drizzle_core::error::DrizzleError::from)?;
-            rel_col += 1;
-            Ok(json)
-        };
-        let store =
-            <Rels as drizzle_core::query::BuildStore>::Store::from_json_columns(&mut next_rel)?;
-
-        results.push(<Rels as drizzle_core::query::BuildRow<_>>::assemble(
-            base, store,
-        ));
-    }
-
-    Ok(results)
-}
-
-// AllColumns: read base from individual row columns via TryFrom<Row>
-#[cfg(feature = "query")]
-impl<'db, 'a, Schema, T, Rels, Cl>
-    common::DrizzleQueryBuilder<
-        'db,
-        'a,
-        &'db Drizzle<Schema>,
-        Schema,
-        T,
-        Rels,
-        drizzle_core::query::AllColumns,
-        Cl,
-    >
-{
-    /// Runs the relational query and returns every root row with its loaded
-    /// relations.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the query fails or a row cannot be decoded.
-    pub fn find_many(
-        self,
-    ) -> drizzle_core::error::Result<
-        Vec<
-            <Rels as drizzle_core::query::BuildRow<
-                <T as drizzle_core::query::QueryTable>::Select,
-            >>::Row,
-        >,
-    >
-    where
-        T: drizzle_core::query::QueryTable,
-        <T as drizzle_core::query::QueryTable>::Select: for<'r> TryFrom<&'r ::rusqlite::Row<'r>>,
-        for<'r> <<T as drizzle_core::query::QueryTable>::Select as TryFrom<&'r ::rusqlite::Row<'r>>>::Error:
-            Into<drizzle_core::error::DrizzleError>,
-        Rels: drizzle_core::query::BuildRow<<T as drizzle_core::query::QueryTable>::Select>
-            + drizzle_core::query::RenderRelations<'a, SQLiteValue<'a>>,
-        <Rels as drizzle_core::query::BuildStore>::Store: drizzle_core::query::DeserializeStore,
-    {
-        relational_find_many(&self.runner.conn, self.builder)
-    }
-}
-
-// AllColumns find_first: requires no LIMIT set yet (internally adds LIMIT 1)
-#[cfg(feature = "query")]
-impl<'db, 'a, Schema, T, Rels, W, Ord>
-    common::DrizzleQueryBuilder<
-        'db,
-        'a,
-        &'db Drizzle<Schema>,
-        Schema,
-        T,
-        Rels,
-        drizzle_core::query::AllColumns,
-        drizzle_core::query::Clauses<W, Ord, drizzle_core::query::NoLimit>,
-    >
-{
-    /// Runs the relational query with `LIMIT 1` and returns the first root row,
-    /// or `None` when nothing matches.
-    ///
-    /// Available only while no `.limit(..)` is set.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the query fails or the row cannot be decoded.
-    pub fn find_first(
-        self,
-    ) -> drizzle_core::error::Result<
-        Option<
-            <Rels as drizzle_core::query::BuildRow<
-                <T as drizzle_core::query::QueryTable>::Select,
-            >>::Row,
-        >,
-    >
-    where
-        T: drizzle_core::query::QueryTable,
-        <T as drizzle_core::query::QueryTable>::Select: for<'r> TryFrom<&'r ::rusqlite::Row<'r>>,
-        for<'r> <<T as drizzle_core::query::QueryTable>::Select as TryFrom<&'r ::rusqlite::Row<'r>>>::Error:
-            Into<drizzle_core::error::DrizzleError>,
-        Rels: drizzle_core::query::BuildRow<<T as drizzle_core::query::QueryTable>::Select>
-            + drizzle_core::query::RenderRelations<'a, SQLiteValue<'a>>,
-        <Rels as drizzle_core::query::BuildStore>::Store: drizzle_core::query::DeserializeStore,
-    {
-        Ok(self.limit(1).find_many()?.into_iter().next())
-    }
-}
-
-/// Runs a `PartialColumns` relational query on `conn` and decodes every row.
-///
-/// Shared by the `&Drizzle` and `&Transaction` runner impls. Base columns are
-/// deserialized from a JSON `"__base"` column.
-#[cfg(feature = "query")]
-pub(crate) fn relational_find_many_partial<'a, T, Rels, Cl>(
-    conn: &Connection,
-    builder: drizzle_core::query::QueryBuilder<
-        'a,
-        SQLiteValue<'a>,
-        T,
-        Rels,
-        drizzle_core::query::PartialColumns,
-        Cl,
-    >,
-) -> drizzle_core::error::Result<
-    Vec<
-        <Rels as drizzle_core::query::BuildRow<
-            <T as drizzle_core::query::QueryTable>::PartialSelect,
-        >>::Row,
-    >,
->
-where
-    T: drizzle_core::query::QueryTable,
-    <T as drizzle_core::query::QueryTable>::PartialSelect: drizzle_core::query::FromJsonObject,
-    Rels: drizzle_core::query::BuildRow<<T as drizzle_core::query::QueryTable>::PartialSelect>
-        + drizzle_core::query::RenderRelations<'a, SQLiteValue<'a>>,
-    <Rels as drizzle_core::query::BuildStore>::Store: drizzle_core::query::DeserializeStore,
-{
-    let column_names = &builder.cols.columns;
-    let col_refs: Vec<&str> = column_names.clone();
-    let mut rendered = Vec::new();
-    builder.relations.render_into(&mut rendered);
-    let query_sql = drizzle_core::query::build_query_sql(
-        T::TABLE,
-        &col_refs,
-        T::BLOB_COLUMNS,
-        T::JSON_PROJECTIONS,
-        rendered,
-        builder.where_sql,
-        builder.order_by_sql,
-        builder.limit,
-        builder.offset,
-        true,
-    );
-    let (sql, bind_params) = query_sql.build();
-
-    drizzle_core::drizzle_trace_query!(&sql, bind_params.len());
-
-    let mut stmt = conn
-        .prepare(&sql)
-        .with_query(|| QueryContext::new(&sql, &bind_params))?;
-    let mut raw_rows = stmt
-        .query(params_from_iter(bind_params.iter().copied()))
-        .with_query(|| QueryContext::new(&sql, &bind_params))?;
-    let mut results = Vec::new();
-
-    while let Some(row) = raw_rows
-        .next()
-        .with_query(|| QueryContext::new(&sql, &bind_params))?
-    {
-        // Column 0 is the JSON "__base" object
-        let base_json: String = row.get(0)?;
-        let base = <T as drizzle_core::query::QueryTable>::PartialSelect::from_json_str(
-            &base_json, "base",
-        )?;
-
-        let mut rel_col = 1usize;
-        let mut next_rel = || {
-            let json: Option<String> = row
-                .get(rel_col)
-                .map_err(drizzle_core::error::DrizzleError::from)?;
-            rel_col += 1;
-            Ok(json)
-        };
-        let store =
-            <Rels as drizzle_core::query::BuildStore>::Store::from_json_columns(&mut next_rel)?;
-
-        results.push(<Rels as drizzle_core::query::BuildRow<_>>::assemble(
-            base, store,
-        ));
-    }
-
-    Ok(results)
-}
-
-// PartialColumns: read base from a single JSON "__base" column via FromJsonObject
-#[cfg(feature = "query")]
-impl<'db, 'a, Schema, T, Rels, Cl>
-    common::DrizzleQueryBuilder<
-        'db,
-        'a,
-        &'db Drizzle<Schema>,
-        Schema,
-        T,
-        Rels,
-        drizzle_core::query::PartialColumns,
-        Cl,
-    >
-{
-    /// Runs the relational query and returns every root row with its loaded
-    /// relations, in the table's `PartialSelect*` shape.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the query fails or a row cannot be decoded.
-    pub fn find_many(
-        self,
-    ) -> drizzle_core::error::Result<
-        Vec<
-            <Rels as drizzle_core::query::BuildRow<
-                <T as drizzle_core::query::QueryTable>::PartialSelect,
-            >>::Row,
-        >,
-    >
-    where
-        T: drizzle_core::query::QueryTable,
-        <T as drizzle_core::query::QueryTable>::PartialSelect: drizzle_core::query::FromJsonObject,
-        Rels: drizzle_core::query::BuildRow<<T as drizzle_core::query::QueryTable>::PartialSelect>
-            + drizzle_core::query::RenderRelations<'a, SQLiteValue<'a>>,
-        <Rels as drizzle_core::query::BuildStore>::Store: drizzle_core::query::DeserializeStore,
-    {
-        relational_find_many_partial(&self.runner.conn, self.builder)
-    }
-}
-
-// PartialColumns find_first: requires no LIMIT set yet
-#[cfg(feature = "query")]
-impl<'db, 'a, Schema, T, Rels, W, Ord>
-    common::DrizzleQueryBuilder<
-        'db,
-        'a,
-        &'db Drizzle<Schema>,
-        Schema,
-        T,
-        Rels,
-        drizzle_core::query::PartialColumns,
-        drizzle_core::query::Clauses<W, Ord, drizzle_core::query::NoLimit>,
-    >
-{
-    /// Runs the relational query with `LIMIT 1` and returns the first root row,
-    /// or `None` when nothing matches.
-    ///
-    /// Available only while no `.limit(..)` is set.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the query fails or the row cannot be decoded.
-    pub fn find_first(
-        self,
-    ) -> drizzle_core::error::Result<
-        Option<
-            <Rels as drizzle_core::query::BuildRow<
-                <T as drizzle_core::query::QueryTable>::PartialSelect,
-            >>::Row,
-        >,
-    >
-    where
-        T: drizzle_core::query::QueryTable,
-        <T as drizzle_core::query::QueryTable>::PartialSelect: drizzle_core::query::FromJsonObject,
-        Rels: drizzle_core::query::BuildRow<<T as drizzle_core::query::QueryTable>::PartialSelect>
-            + drizzle_core::query::RenderRelations<'a, SQLiteValue<'a>>,
-        <Rels as drizzle_core::query::BuildStore>::Store: drizzle_core::query::DeserializeStore,
-    {
-        Ok(self.limit(1).find_many()?.into_iter().next())
+impl PositionalRow for ::rusqlite::Row<'_> {
+    fn json(&self, index: usize) -> drizzle_core::error::Result<Option<std::borrow::Cow<'_, str>>> {
+        let value = self.get_ref(index)?;
+        let text = value.as_str_or_null().map_err(::rusqlite::Error::from)?;
+        Ok(text.map(std::borrow::Cow::Borrowed))
     }
 }
 
 #[cfg(feature = "query")]
-impl<'a, T, Rels>
-    common::DrizzlePreparedQuery<'a, Connection, T, Rels, drizzle_core::query::AllColumns>
-{
+impl TryIntoSelect for ::rusqlite::Row<'_> {}
+
+#[cfg(feature = "query")]
+crate::builder::relational::relational_finders! {
+    impl[Schema] SQLiteValue<'q>, &'db Drizzle<Schema>, for<'r> &'r ::rusqlite::Row<'r>
+}
+
+#[cfg(feature = "query")]
+impl<T, Rels, Cols> common::DrizzlePreparedQuery<'_, Connection, T, Rels, Cols> {
     /// Runs the prepared relational query with `params` bound and returns
     /// every root row with its loaded relations.
     ///
@@ -1490,49 +1018,24 @@ impl<'a, T, Rels>
     ///
     /// Returns an error when a placeholder is missing or unknown, when the
     /// query fails, or when a row cannot be decoded.
-    pub fn find_many<const N: usize>(
-        &self,
+    pub fn find_many<'b, const N: usize>(
+        &'b self,
         conn: &Connection,
-        params: [drizzle_core::param::ParamBind<'a, SQLiteValue<'a>>; N],
-    ) -> drizzle_core::error::Result<
-        Vec<
-            <Rels as drizzle_core::query::BuildRow<
-                <T as drizzle_core::query::QueryTable>::Select,
-            >>::Row,
-        >,
-    >
+        params: [drizzle_core::param::ParamBind<'b, SQLiteValue<'b>>; N],
+    ) -> drizzle_core::error::Result<Vec<Loaded<T, Rels, Cols>>>
     where
         T: drizzle_core::query::QueryTable,
-        <T as drizzle_core::query::QueryTable>::Select: for<'r> TryFrom<&'r ::rusqlite::Row<'r>>,
-        for<'r> <<T as drizzle_core::query::QueryTable>::Select as TryFrom<&'r ::rusqlite::Row<'r>>>::Error:
-            Into<drizzle_core::error::DrizzleError>,
-        Rels: drizzle_core::query::BuildRow<<T as drizzle_core::query::QueryTable>::Select>,
-        <Rels as drizzle_core::query::BuildStore>::Store: drizzle_core::query::DeserializeStore,
+        Cols: for<'r> DecodeRow<T, &'r ::rusqlite::Row<'r>>,
+        Rels: drizzle_core::query::BuildRow<Cols::Model>,
+        Rels::Store: drizzle_core::query::DeserializeStore,
     {
-        let num_base_cols = T::COLUMN_NAMES.len();
-        let (sql_str, params) = self.inner.bind(params)?;
-        let mut stmt = conn.prepare_cached(sql_str)?;
-        let mut raw_rows = stmt.query(params_from_iter(params))?;
+        let (sql, params) = self.inner.bind(params)?;
+        let mut stmt = conn.prepare_cached(sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
         let mut results = Vec::new();
-
-        while let Some(row) = raw_rows.next()? {
-            let base = <T as drizzle_core::query::QueryTable>::Select::try_from(row)
-                .map_err(Into::into)?;
-
-            let mut rel_col = num_base_cols;
-            let mut next_rel = || {
-                let json: Option<String> = row.get(rel_col).map_err(DrizzleError::from)?;
-                rel_col += 1;
-                Ok(json)
-            };
-            let store =
-                <Rels as drizzle_core::query::BuildStore>::Store::from_json_columns(&mut next_rel)?;
-
-            results.push(<Rels as drizzle_core::query::BuildRow<_>>::assemble(
-                base, store,
-            ));
+        while let Some(row) = rows.next()? {
+            results.push(Cols::decode::<Rels>(row)?);
         }
-
         Ok(results)
     }
 
@@ -1546,125 +1049,23 @@ impl<'a, T, Rels>
     ///
     /// Returns an error when a placeholder is missing or unknown, when the
     /// query fails, or when a row cannot be decoded.
-    pub fn find_first<const N: usize>(
-        &self,
+    pub fn find_first<'b, const N: usize>(
+        &'b self,
         conn: &Connection,
-        params: [drizzle_core::param::ParamBind<'a, SQLiteValue<'a>>; N],
-    ) -> drizzle_core::error::Result<
-        Option<
-            <Rels as drizzle_core::query::BuildRow<
-                <T as drizzle_core::query::QueryTable>::Select,
-            >>::Row,
-        >,
-    >
+        params: [drizzle_core::param::ParamBind<'b, SQLiteValue<'b>>; N],
+    ) -> drizzle_core::error::Result<Option<Loaded<T, Rels, Cols>>>
     where
         T: drizzle_core::query::QueryTable,
-        <T as drizzle_core::query::QueryTable>::Select: for<'r> TryFrom<&'r ::rusqlite::Row<'r>>,
-        for<'r> <<T as drizzle_core::query::QueryTable>::Select as TryFrom<&'r ::rusqlite::Row<'r>>>::Error:
-            Into<drizzle_core::error::DrizzleError>,
-        Rels: drizzle_core::query::BuildRow<<T as drizzle_core::query::QueryTable>::Select>,
-        <Rels as drizzle_core::query::BuildStore>::Store: drizzle_core::query::DeserializeStore,
+        Cols: for<'r> DecodeRow<T, &'r ::rusqlite::Row<'r>>,
+        Rels: drizzle_core::query::BuildRow<Cols::Model>,
+        Rels::Store: drizzle_core::query::DeserializeStore,
     {
         Ok(self.find_many(conn, params)?.into_iter().next())
     }
 }
 
-#[cfg(feature = "query")]
-impl<'a, T, Rels>
-    common::DrizzlePreparedQuery<'a, Connection, T, Rels, drizzle_core::query::PartialColumns>
-{
-    /// Runs the prepared relational query with `params` bound and returns
-    /// every root row with its loaded relations.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when a placeholder is missing or unknown, when the
-    /// query fails, or when a row cannot be decoded.
-    pub fn find_many<const N: usize>(
-        &self,
-        conn: &Connection,
-        params: [drizzle_core::param::ParamBind<'a, SQLiteValue<'a>>; N],
-    ) -> drizzle_core::error::Result<
-        Vec<
-            <Rels as drizzle_core::query::BuildRow<
-                <T as drizzle_core::query::QueryTable>::PartialSelect,
-            >>::Row,
-        >,
-    >
-    where
-        T: drizzle_core::query::QueryTable,
-        <T as drizzle_core::query::QueryTable>::PartialSelect: drizzle_core::query::FromJsonObject,
-        Rels: drizzle_core::query::BuildRow<<T as drizzle_core::query::QueryTable>::PartialSelect>,
-        <Rels as drizzle_core::query::BuildStore>::Store: drizzle_core::query::DeserializeStore,
-    {
-        let (sql_str, params) = self.inner.bind(params)?;
-        let mut stmt = conn.prepare_cached(sql_str)?;
-        let mut raw_rows = stmt.query(params_from_iter(params))?;
-        let mut results = Vec::new();
-
-        while let Some(row) = raw_rows.next()? {
-            let base_json: String = row.get(0)?;
-            let base = <T as drizzle_core::query::QueryTable>::PartialSelect::from_json_str(
-                &base_json, "base",
-            )?;
-
-            let mut rel_col = 1usize;
-            let mut next_rel = || {
-                let json: Option<String> = row.get(rel_col).map_err(DrizzleError::from)?;
-                rel_col += 1;
-                Ok(json)
-            };
-            let store =
-                <Rels as drizzle_core::query::BuildStore>::Store::from_json_columns(&mut next_rel)?;
-
-            results.push(<Rels as drizzle_core::query::BuildRow<_>>::assemble(
-                base, store,
-            ));
-        }
-
-        Ok(results)
-    }
-
-    /// Runs the prepared relational query and returns its first root row, or
-    /// `None` when nothing matches.
-    ///
-    /// Every matching row is still fetched; call `.limit(1)` before
-    /// `.prepare()` to limit the query itself.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when a placeholder is missing or unknown, when the
-    /// query fails, or when a row cannot be decoded.
-    pub fn find_first<const N: usize>(
-        &self,
-        conn: &Connection,
-        params: [drizzle_core::param::ParamBind<'a, SQLiteValue<'a>>; N],
-    ) -> drizzle_core::error::Result<
-        Option<
-            <Rels as drizzle_core::query::BuildRow<
-                <T as drizzle_core::query::QueryTable>::PartialSelect,
-            >>::Row,
-        >,
-    >
-    where
-        T: drizzle_core::query::QueryTable,
-        <T as drizzle_core::query::QueryTable>::PartialSelect: drizzle_core::query::FromJsonObject,
-        Rels: drizzle_core::query::BuildRow<<T as drizzle_core::query::QueryTable>::PartialSelect>,
-        <Rels as drizzle_core::query::BuildStore>::Store: drizzle_core::query::DeserializeStore,
-    {
-        Ok(self.find_many(conn, params)?.into_iter().next())
-    }
-}
-
-impl<S, Schema, State, Table, Mk, Rw, Grouped>
-    DrizzleBuilder<'_, S, QueryBuilder<'_, Schema, State, Table, Mk, Rw, Grouped>, State>
-{
-    /// Runs the statement and returns the number of rows it changed.
-    ///
-    /// Use it for `INSERT`, `UPDATE`, and `DELETE`. A statement with a
-    /// `RETURNING` clause still runs to completion; its returned rows are
-    /// counted, not decoded (use [`all`](Self::all) to read them).
-    ///
+crate::builder::run::query_methods! {
+    impl[] DrizzleBuilder<'_>, for<'r> &'r ::rusqlite::Row<'r>;
     /// # Examples
     ///
     /// ```
@@ -1689,35 +1090,7 @@ impl<S, Schema, State, Table, Mk, Rw, Grouped>
     /// # #[cfg(not(feature = "rusqlite"))]
     /// # fn main() {}
     /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when SQLite cannot prepare or run the statement, for
-    /// example on a constraint violation. The error carries the SQL and its
-    /// parameters ([`DrizzleError::QueryFailed`]).
-    pub fn execute(self) -> drizzle_core::error::Result<u64>
-    where
-        State: builder::ExecutableState,
-    {
-        #[cfg(feature = "profiling")]
-        drizzle_core::drizzle_profile_scope!("sqlite.rusqlite", "builder.execute");
-        let (sql_str, params) = self.builder.sql.build();
-        drizzle_core::drizzle_trace_query!(&sql_str, params.len());
-        execute_sql(
-            &self.runner.conn,
-            &sql_str,
-            params_from_iter(params.iter().copied()),
-            self.builder.sql.has_returning(),
-        )
-        .with_query(|| QueryContext::new(&sql_str, &params))
-    }
-
-    /// Runs the query and decodes every row into `R`.
-    ///
-    /// `R` is usually the generated `Select*` model (for `select(())`), a
-    /// tuple matching the selected columns, or a type deriving
-    /// [`SQLiteFromRow`](crate::sqlite::SQLiteFromRow).
-    ///
+    execute;
     /// # Examples
     ///
     /// ```
@@ -1744,24 +1117,7 @@ impl<S, Schema, State, Table, Mk, Rw, Grouped>
     /// # fn main() {}
     /// ```
     ///
-    /// # Errors
-    ///
-    /// Returns an error when SQLite cannot prepare or run the query, or when a
-    /// row cannot be decoded into `R`. Query errors carry the SQL and its
-    /// parameters ([`DrizzleError::QueryFailed`]).
-    ///
-    /// # Compile-time checks
-    ///
-    /// The call does not compile unless:
-    ///
-    /// - every column the query reads (in `SELECT`, `WHERE`, `ORDER BY`, ...)
-    ///   belongs to a table in its `FROM`/`JOIN` list;
-    /// - `R` matches the selection: one field per selected column, with a
-    ///   compatible type, and `Option<T>` wherever the value can be `NULL`
-    ///   (a nullable column, or any column of an outer-joined table);
-    /// - with `GROUP BY`, each column in a selected tuple is grouped or
-    ///   aggregated;
-    /// - a raw `sql!` selection carries an explicit result type.
+    /// A column of a table the query does not read does not compile:
     ///
     /// ```compile_fail,E0277
     /// # mod app { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/readme/sqlite.rs")); }
@@ -1773,46 +1129,7 @@ impl<S, Schema, State, Table, Mk, Rw, Grouped>
     /// # Ok(())
     /// # }
     /// ```
-    pub fn all<R, Proof, AggProof>(self) -> drizzle_core::error::Result<Vec<R>>
-    where
-        State: builder::ExecutableState,
-        for<'r> Mk: drizzle_core::row::DecodeSelectedRef<&'r ::rusqlite::Row<'r>, R>
-            + drizzle_core::row::MarkerScopeValidFor<Proof>
-            + drizzle_core::row::StrictDecodeMarker
-            + drizzle_core::row::MarkerColumnCountValid<::rusqlite::Row<'r>, Rw, R, Proof>,
-        Mk: drizzle_core::row::MarkerAggValidFor<Grouped, AggProof>,
-    {
-        #[cfg(feature = "profiling")]
-        drizzle_core::drizzle_profile_scope!("sqlite.rusqlite", "builder.all");
-        let (sql_str, params) = self.builder.sql.build();
-        drizzle_core::drizzle_trace_query!(&sql_str, params.len());
-
-        let mut stmt = self
-            .runner
-            .conn
-            .prepare(&sql_str)
-            .with_query(|| QueryContext::new(&sql_str, &params))?;
-        let mut raw_rows = stmt
-            .query(params_from_iter(params.iter().copied()))
-            .with_query(|| QueryContext::new(&sql_str, &params))?;
-        let mut decoded = Vec::new();
-        while let Some(row) = raw_rows
-            .next()
-            .with_query(|| QueryContext::new(&sql_str, &params))?
-        {
-            decoded.push(<Mk as drizzle_core::row::DecodeSelectedRef<
-                &::rusqlite::Row<'_>,
-                R,
-            >>::decode(row)?);
-        }
-        Ok(decoded)
-    }
-
-    /// Runs the query and returns an iterator over its rows, decoded into the
-    /// row type the query infers from its selection.
-    ///
-    /// Unlike [`all`](Self::all), you do not pick the row type: `select(())`
-    /// yields the table's `Select*` model and a column tuple yields a tuple.
+    all;
     /// Every row is fetched and decoded before this returns.
     ///
     /// # Examples
@@ -1832,54 +1149,8 @@ impl<S, Schema, State, Table, Mk, Rw, Grouped>
     /// # #[cfg(not(feature = "rusqlite"))]
     /// # fn main() {}
     /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when SQLite cannot prepare or run the query, or when a
-    /// row cannot be decoded.
-    ///
-    /// # Compile-time checks
-    ///
-    /// The same scope and grouping checks as [`all`](Self::all).
-    pub fn rows<Proof, AggProof>(self) -> drizzle_core::error::Result<Rows<Rw>>
-    where
-        State: builder::ExecutableState,
-        for<'r> Mk: drizzle_core::row::MarkerScopeValidFor<Proof>
-            + drizzle_core::row::StrictDecodeMarker
-            + drizzle_core::row::MarkerColumnCountValid<::rusqlite::Row<'r>, Rw, Rw, Proof>,
-        Mk: drizzle_core::row::MarkerAggValidFor<Grouped, AggProof>,
-        Rw: for<'r> TryFrom<&'r ::rusqlite::Row<'r>>,
-        for<'r> <Rw as TryFrom<&'r ::rusqlite::Row<'r>>>::Error:
-            Into<drizzle_core::error::DrizzleError>,
-    {
-        #[cfg(feature = "profiling")]
-        drizzle_core::drizzle_profile_scope!("sqlite.rusqlite", "builder.rows");
-        let (sql_str, params) = self.builder.sql.build();
-        drizzle_core::drizzle_trace_query!(&sql_str, params.len());
-
-        let mut stmt = self
-            .runner
-            .conn
-            .prepare(&sql_str)
-            .with_query(|| QueryContext::new(&sql_str, &params))?;
-        let mut rows = stmt
-            .query_and_then(params_from_iter(params.iter().copied()), |row| {
-                Rw::try_from(row).map_err(Into::into)
-            })
-            .with_query(|| QueryContext::new(&sql_str, &params))?;
-
-        let (lower, _) = rows.size_hint();
-        let mut decoded = Vec::with_capacity(lower);
-        for row in rows {
-            decoded.push(row?);
-        }
-
-        Ok(Rows::new(decoded))
-    }
-
-    /// Runs the query and decodes its first row into `R`.
-    ///
-    /// Rows after the first are ignored; add `.limit(1)` if the query could
+    rows;
+    /// Rows after the first are ignored; add `.limit(1)` to a query that could
     /// match many.
     ///
     /// # Examples
@@ -1908,54 +1179,5 @@ impl<S, Schema, State, Table, Mk, Rw, Grouped>
     /// # #[cfg(not(feature = "rusqlite"))]
     /// # fn main() {}
     /// ```
-    ///
-    /// Returns `None` when no row matches. A query that always returns one
-    /// row (only aggregates, with no GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET
-    /// or set operation) returns the row itself, and fails with
-    /// [`DrizzleError::NotFound`](drizzle_core::error::DrizzleError::NotFound)
-    /// if the database returns none.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error
-    /// when SQLite cannot prepare or run the query, or when the row cannot be
-    /// decoded into `R`.
-    ///
-    /// # Compile-time checks
-    ///
-    /// The same scope, `NULL`, and grouping checks as [`all`](Self::all).
-    pub fn get<R, Proof, AggProof>(
-        self,
-    ) -> drizzle_core::error::Result<drizzle_core::row::GetRow<Mk, Grouped, State, R>>
-    where
-        Mk: drizzle_core::row::QueryRows<Grouped, State>,
-        State: builder::ExecutableState,
-        for<'r> Mk: drizzle_core::row::DecodeSelectedRef<&'r ::rusqlite::Row<'r>, R>
-            + drizzle_core::row::MarkerScopeValidFor<Proof>
-            + drizzle_core::row::StrictDecodeMarker
-            + drizzle_core::row::MarkerColumnCountValid<::rusqlite::Row<'r>, Rw, R, Proof>,
-        Mk: drizzle_core::row::MarkerAggValidFor<Grouped, AggProof>,
-    {
-        #[cfg(feature = "profiling")]
-        drizzle_core::drizzle_profile_scope!("sqlite.rusqlite", "builder.get");
-        let (sql_str, params) = self.builder.sql.build();
-        drizzle_core::drizzle_trace_query!(&sql_str, params.len());
-
-        let mut stmt = self
-            .runner
-            .conn
-            .prepare(&sql_str)
-            .with_query(|| QueryContext::new(&sql_str, &params))?;
-        let row = stmt
-            .query_row(params_from_iter(params.iter().copied()), |row| {
-                Ok(<Mk as drizzle_core::row::DecodeSelectedRef<
-                    &::rusqlite::Row<'_>,
-                    R,
-                >>::decode(row))
-            })
-            .optional()
-            .with_query(|| QueryContext::new(&sql_str, &params))?
-            .transpose()?;
-        drizzle_core::row::first_row::<Mk, Grouped, State, R>(row)
-    }
+    get;
 }

@@ -1,8 +1,8 @@
-mod owned;
-pub use owned::*;
-
 use crate::prelude::*;
-use crate::{placeholder::Placeholder, traits::SQLParam};
+use crate::{
+    placeholder::Placeholder,
+    traits::{BorrowedParam, SQLParam},
+};
 
 /// A placeholder in a SQL fragment, with its value once bound.
 #[derive(Debug, Clone)]
@@ -20,20 +20,16 @@ impl<'a, V: SQLParam> Param<'a, V> {
     }
 }
 
-impl<V: SQLParam> From<OwnedParam<V>> for Param<'_, V> {
-    fn from(value: OwnedParam<V>) -> Self {
-        Self {
-            placeholder: value.placeholder,
-            value: value.value.map(|v| Cow::Owned(v)),
-        }
-    }
-}
-
-impl<'a, V: SQLParam> From<&'a OwnedParam<V>> for Param<'a, V> {
-    fn from(value: &'a OwnedParam<V>) -> Self {
-        Self {
-            placeholder: value.placeholder,
-            value: value.value.as_ref().map(|v| Cow::Borrowed(v)),
+impl<V: BorrowedParam> Param<'_, V> {
+    /// Copies the data the bound value borrows, giving a parameter valid for
+    /// any lifetime.
+    #[must_use]
+    pub fn into_owned<'b>(self) -> Param<'b, V::At<'b>> {
+        Param {
+            placeholder: self.placeholder,
+            value: self
+                .value
+                .map(|value| Cow::Owned(value.into_owned().detach())),
         }
     }
 }
@@ -56,27 +52,10 @@ impl<T: SQLParam> Param<'_, T> {
         }
     }
 
-    /// Creates a parameter with no value yet.
-    #[must_use]
-    pub const fn from_placeholder(placeholder: Placeholder) -> Self {
-        Self {
-            placeholder,
-            value: None,
-        }
-    }
-
     /// Creates a named parameter holding `value`.
     pub const fn named(name: &'static str, value: T) -> Self {
         Self {
             placeholder: Placeholder::named(name),
-            value: Some(Cow::Owned(value)),
-        }
-    }
-
-    /// Creates a parameter with the given placeholder, holding `value`.
-    pub const fn with_placeholder(placeholder: Placeholder, value: T) -> Self {
-        Self {
-            placeholder,
             value: Some(Cow::Owned(value)),
         }
     }

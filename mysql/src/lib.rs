@@ -18,7 +18,6 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![warn(missing_docs)]
 
-#[cfg(not(feature = "std"))]
 extern crate alloc;
 
 pub(crate) mod prelude {
@@ -29,6 +28,7 @@ pub(crate) mod prelude {
     pub use alloc::{
         borrow::Cow,
         boxed::Box,
+        format,
         rc::Rc,
         string::{String, ToString},
         sync::Arc,
@@ -42,9 +42,11 @@ pub mod builder;
 /// views.
 pub mod common;
 pub mod driver;
-pub mod helpers;
 pub mod index;
+pub mod index_hint;
 pub mod result;
+#[doc(hidden)]
+pub mod schema;
 /// Traits implemented by generated MySQL schema types and custom columns.
 pub mod traits;
 pub mod transaction;
@@ -55,11 +57,12 @@ pub mod types {
 }
 
 pub mod values;
+pub mod variable;
 
 pub use common::MySQLViewInfo;
 pub use driver::{MySQLRow, MySQLRowAccess};
 pub use drizzle_core::{MySQLDialect, ParamBind};
 pub use drizzle_types::mysql::ddl::{ViewAlgorithm, ViewCheckOption, ViewSqlSecurity};
-pub use index::{IndexKeyPart, IndexOrder, MySQLIndexAlgorithm, MySQLIndexLock, MySQLIndexMethod};
+pub use index::{IndexAlgorithm, IndexColumn, IndexLock, IndexMethod};
 pub use result::MySQLMutationResult;
 pub use transaction::{AccessMode, IsolationLevel, TransactionConfig};

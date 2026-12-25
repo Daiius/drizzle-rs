@@ -51,11 +51,8 @@ mod migration;
 pub mod prepared;
 
 use drizzle_core::{
+    SQL,
     error::{DrizzleError, QueryContext, Result, ResultExt},
-    row::{
-        DecodeSelectedRef, FromDrizzleRow, MarkerAggValidFor, MarkerColumnCountValid,
-        MarkerScopeValidFor, StrictDecodeMarker,
-    },
     traits::ToSQL,
 };
 use drizzle_mysql::{
@@ -71,8 +68,9 @@ use mysql::{Row, Value, prelude::Queryable};
 
 use crate::builder::mysql::{
     common,
-    driver_common::{QueryOutput, positional, render},
+    driver_common::{BlockingPreparedAdapter, QueryOutput, positional, render},
     introspect,
+    run::blocking as run,
 };
 use crate::transaction::{
     mysql::mysql_sync::{Transaction, TransactionConnection},
@@ -453,96 +451,9 @@ impl<Connection: Queryable, Schema> Drizzle<Connection, Schema> {
         apply(&mut self.connection, schema, renames)
     }
 
-    pub(crate) fn execute_rendered<'q>(
-        &mut self,
-        query: impl ToSQL<'q, MySQLValue<'q>>,
-    ) -> Result<MySQLMutationResult> {
-        self.ensure_session()?;
-        let (sql, values) = render(query);
-        execute_request(&mut self.connection, &sql, &values)
-    }
+    crate::builder::mysql::run::statement_methods!([] [] [mut]);
 
-    pub(crate) fn query_rendered<'q>(
-        &mut self,
-        query: impl ToSQL<'q, MySQLValue<'q>>,
-    ) -> Result<QueryOutput<'q>> {
-        self.ensure_session()?;
-        let (sql, values) = render(query);
-        let rows = query_request(&mut self.connection, &sql, &values)?;
-        Ok(QueryOutput::new(sql, values, rows))
-    }
-
-    pub(crate) fn query_first_rendered<'q>(
-        &mut self,
-        query: impl ToSQL<'q, MySQLValue<'q>>,
-    ) -> Result<QueryOutput<'q>> {
-        self.ensure_session()?;
-        let (sql, values) = render(query);
-        let rows = query_first_request(&mut self.connection, &sql, &values)?
-            .into_iter()
-            .collect();
-        Ok(QueryOutput::new(sql, values, rows))
-    }
-
-    /// Executes arbitrary typed MySQL SQL through the prepared/binary protocol.
-    ///
-    /// The result contains affected-row and last-insert-ID metadata from the
-    /// server's OK packet.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if session initialization or statement execution fails.
-    pub fn execute<'q>(
-        &mut self,
-        query: impl ToSQL<'q, MySQLValue<'q>>,
-    ) -> Result<MySQLMutationResult> {
-        let result = self.execute_rendered(query);
-        // Arbitrary SQL can change the session settings owned by this adapter.
-        self.session_ready = false;
-        result
-    }
-
-    /// Executes typed MySQL SQL and decodes every returned row.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if execution or row decoding fails.
-    pub fn all<'q, R>(&mut self, query: impl ToSQL<'q, MySQLValue<'q>>) -> Result<Vec<R>>
-    where
-        for<'row> R: FromDrizzleRow<MySQLRow<'row, Row>>,
-    {
-        self.rows::<_, R>(query)?.collect()
-    }
-
-    /// Executes typed MySQL SQL and returns a decoded iterator over its
-    /// materialized rows.
-    ///
-    /// The database result is fully consumed before this method returns.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if execution or row decoding fails.
-    pub fn rows<'q, T, R>(&mut self, query: T) -> Result<Rows<R>>
-    where
-        T: ToSQL<'q, MySQLValue<'q>>,
-        for<'row> R: FromDrizzleRow<MySQLRow<'row, Row>>,
-    {
-        Ok(self.query_rendered(query)?.rows::<R>())
-    }
-
-    /// Executes typed MySQL SQL and decodes the first row.
-    ///
-    /// Returns `None` when no row matches.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if execution or decoding fails.
-    pub fn get<'q, R>(&mut self, query: impl ToSQL<'q, MySQLValue<'q>>) -> Result<Option<R>>
-    where
-        for<'row> R: FromDrizzleRow<MySQLRow<'row, Row>>,
-    {
-        self.query_first_rendered(query)?.decode_first_row()
-    }
+    crate::builder::mysql::driver_common::mysql_variable_method!([] [mut] self);
 
     /// Creates a typed relational query for `table`.
     #[cfg(feature = "query")]
@@ -553,269 +464,101 @@ impl<Connection: Queryable, Schema> Drizzle<Connection, Schema> {
     where
         Table: drizzle_core::query::QueryTable,
     {
-        common::DrizzleQueryBuilder {
-            runner: self,
-            builder: drizzle_core::query::QueryBuilder::new(),
-            state: core::marker::PhantomData,
-        }
+        common::DrizzleQueryBuilder::new(self)
     }
 
-    mysql_builder_constructors!(Connection, [&'db mut self], self);
+    common::mysql_start_methods!(&'db mut Self; [&'db mut self] self);
 }
 
-#[cfg(feature = "query")]
-#[doc(hidden)]
-pub struct RelationalPrepared;
+impl<Connection: Queryable, Schema> run::Runner for &mut Drizzle<Connection, Schema> {
+    fn execute_raw(self, query: &SQL<'_, MySQLValue<'_>>) -> Result<MySQLMutationResult> {
+        let result = run::Runner::execute_rendered(&mut *self, query);
+        self.session_ready = false;
+        result
+    }
 
-#[cfg(feature = "query")]
-impl<Connection, Schema> common::RelationalPreparedDriver for &mut Drizzle<Connection, Schema> {
-    type PreparedDriver = RelationalPrepared;
-}
+    fn execute_rendered(self, query: &SQL<'_, MySQLValue<'_>>) -> Result<MySQLMutationResult> {
+        self.ensure_session()?;
+        let (sql, values) = render(query);
+        execute_request(&mut self.connection, &sql, &values)
+    }
 
-#[cfg(feature = "query")]
-impl<'db, 'q, Connection, Schema, Table, Relations, Clauses>
-    common::DrizzleQueryBuilder<
-        'db,
-        'q,
-        &'db mut Drizzle<Connection, Schema>,
-        Schema,
-        Table,
-        Relations,
-        drizzle_core::query::AllColumns,
-        Clauses,
-    >
-where
-    Connection: Queryable,
-{
-    /// Executes the relational query and decodes every full row.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if execution or relational row decoding fails.
-    pub fn find_many(
-        self,
-    ) -> Result<Vec<<Relations as drizzle_core::query::BuildRow<Table::Select>>::Row>>
-    where
-        Table: drizzle_core::query::QueryTable,
-        for<'row> Table::Select: FromDrizzleRow<MySQLRow<'row, Row>>,
-        Relations: drizzle_core::query::BuildRow<Table::Select>
-            + drizzle_core::query::RenderRelations<'q, MySQLValue<'q>>,
-        Relations::Store: drizzle_core::query::DeserializeStore,
-    {
-        let query = common::render_relational_all(self.builder);
-        self.runner
-            .query_rendered(query)?
-            .decode_relational_all::<Table, Relations>()
+    fn query_rendered<'q>(self, query: &SQL<'_, MySQLValue<'q>>) -> Result<QueryOutput<'q>> {
+        self.ensure_session()?;
+        let (sql, values) = render(query);
+        let rows = query_request(&mut self.connection, &sql, &values)?;
+        Ok(QueryOutput::new(sql, values, rows))
+    }
+
+    fn query_first_rendered<'q>(self, query: &SQL<'_, MySQLValue<'q>>) -> Result<QueryOutput<'q>> {
+        self.ensure_session()?;
+        let (sql, values) = render(query);
+        let rows = query_first_request(&mut self.connection, &sql, &values)?
+            .into_iter()
+            .collect();
+        Ok(QueryOutput::new(sql, values, rows))
     }
 }
 
-#[cfg(feature = "query")]
-impl<'db, 'q, Connection, Schema, Table, Relations, Where, Order>
-    common::DrizzleQueryBuilder<
-        'db,
-        'q,
-        &'db mut Drizzle<Connection, Schema>,
-        Schema,
-        Table,
-        Relations,
-        drizzle_core::query::AllColumns,
-        drizzle_core::query::Clauses<Where, Order, drizzle_core::query::NoLimit>,
-    >
-where
-    Connection: Queryable,
-{
-    /// Executes the relational query with a one-row limit.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if execution or relational row decoding fails.
-    pub fn find_first(
-        self,
-    ) -> Result<Option<<Relations as drizzle_core::query::BuildRow<Table::Select>>::Row>>
-    where
-        Table: drizzle_core::query::QueryTable,
-        for<'row> Table::Select: FromDrizzleRow<MySQLRow<'row, Row>>,
-        Relations: drizzle_core::query::BuildRow<Table::Select>
-            + drizzle_core::query::RenderRelations<'q, MySQLValue<'q>>,
-        Relations::Store: drizzle_core::query::DeserializeStore,
-    {
-        Ok(self.limit(1).find_many()?.into_iter().next())
-    }
+impl<Connection, Schema> crate::builder::prepared::Prepares for &mut Drizzle<Connection, Schema> {
+    type PreparedDriver = BlockingPreparedAdapter;
 }
 
 #[cfg(feature = "query")]
-impl<'db, 'q, Connection, Schema, Table, Relations, Clauses>
-    common::DrizzleQueryBuilder<
-        'db,
-        'q,
-        &'db mut Drizzle<Connection, Schema>,
-        Schema,
-        Table,
-        Relations,
-        drizzle_core::query::PartialColumns,
-        Clauses,
-    >
-where
-    Connection: Queryable,
-{
-    /// Executes the relational query and decodes every partial row.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if execution or relational row decoding fails.
-    pub fn find_many(
-        self,
-    ) -> Result<Vec<<Relations as drizzle_core::query::BuildRow<Table::PartialSelect>>::Row>>
-    where
-        Table: drizzle_core::query::QueryTable,
-        Table::PartialSelect: drizzle_core::query::FromJsonObject,
-        Relations: drizzle_core::query::BuildRow<Table::PartialSelect>
-            + drizzle_core::query::RenderRelations<'q, MySQLValue<'q>>,
-        Relations::Store: drizzle_core::query::DeserializeStore,
-    {
-        let query = common::render_relational_partial(self.builder);
-        self.runner
-            .query_rendered(query)?
-            .decode_relational_partial::<Table, Relations>()
-    }
+use crate::builder::relational::{DecodeRow, Loaded};
+
+#[cfg(feature = "query")]
+crate::builder::relational::relational_finders! {
+    impl[Connection, Schema] MySQLValue<'q>, &'db mut Drizzle<Connection, Schema>, for<'r> &'r MySQLRow<'r, Row>, where[Connection: Queryable]
 }
 
 #[cfg(feature = "query")]
-impl<'db, 'q, Connection, Schema, Table, Relations, Where, Order>
-    common::DrizzleQueryBuilder<
-        'db,
-        'q,
-        &'db mut Drizzle<Connection, Schema>,
-        Schema,
-        Table,
-        Relations,
-        drizzle_core::query::PartialColumns,
-        drizzle_core::query::Clauses<Where, Order, drizzle_core::query::NoLimit>,
-    >
-where
-    Connection: Queryable,
-{
-    /// Executes the partial relational query with a one-row limit.
+impl<T, Rels, Cols> common::DrizzlePreparedQuery<'_, BlockingPreparedAdapter, T, Rels, Cols> {
+    /// Runs the prepared relational query with `params` bound and returns
+    /// every root row with its loaded relations.
     ///
     /// # Errors
     ///
-    /// Returns an error if execution or relational row decoding fails.
-    pub fn find_first(
-        self,
-    ) -> Result<Option<<Relations as drizzle_core::query::BuildRow<Table::PartialSelect>>::Row>>
-    where
-        Table: drizzle_core::query::QueryTable,
-        Table::PartialSelect: drizzle_core::query::FromJsonObject,
-        Relations: drizzle_core::query::BuildRow<Table::PartialSelect>
-            + drizzle_core::query::RenderRelations<'q, MySQLValue<'q>>,
-        Relations::Store: drizzle_core::query::DeserializeStore,
-    {
-        Ok(self.limit(1).find_many()?.into_iter().next())
-    }
-}
-
-#[cfg(feature = "query")]
-impl<'q, Table, Relations>
-    common::DrizzlePreparedQuery<
-        'q,
-        RelationalPrepared,
-        Table,
-        Relations,
-        drizzle_core::query::AllColumns,
-    >
-{
-    /// Executes the prepared relational query and decodes every full row.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if binding, execution, or relational decoding fails.
-    pub fn find_many(
-        &self,
+    /// Returns an error when a placeholder is missing or unknown, when the
+    /// query fails, or when a row cannot be decoded.
+    pub fn find_many<'b>(
+        &'b self,
         connection: &mut impl Queryable,
-        params: impl IntoIterator<Item = drizzle_core::ParamBind<'q, MySQLValue<'q>>>,
-    ) -> Result<Vec<<Relations as drizzle_core::query::BuildRow<Table::Select>>::Row>>
+        params: impl IntoIterator<Item = drizzle_core::ParamBind<'b, MySQLValue<'b>>>,
+    ) -> drizzle_core::error::Result<Vec<Loaded<T, Rels, Cols>>>
     where
-        Table: drizzle_core::query::QueryTable,
-        for<'row> Table::Select: FromDrizzleRow<MySQLRow<'row, Row>>,
-        Relations: drizzle_core::query::BuildRow<Table::Select>,
-        Relations::Store: drizzle_core::query::DeserializeStore,
+        T: drizzle_core::query::QueryTable,
+        Cols: for<'r> DecodeRow<T, &'r MySQLRow<'r, Row>>,
+        Rels: drizzle_core::query::BuildRow<Cols::Model>,
+        Rels::Store: drizzle_core::query::DeserializeStore,
     {
         initialize_session(connection)?;
         let (sql, values) = self.inner.bind(params)?;
-        let values = values.collect::<Vec<_>>();
+        let values = values.into_vec();
         let rows = query_request(connection, sql, &values)?;
-        QueryOutput::new(sql.to_owned(), values, rows).decode_relational_all::<Table, Relations>()
+        QueryOutput::new(sql.to_owned(), values, rows).decode_all(|row| Cols::decode::<Rels>(row))
     }
 
-    /// Executes the prepared relational query and decodes its first full row.
+    /// Runs the prepared relational query and returns its first root row, or
+    /// `None` when nothing matches.
+    ///
+    /// Every matching row is still fetched; call `.limit(1)` before
+    /// `.prepare()` to limit the query itself.
     ///
     /// # Errors
     ///
-    /// Returns an error if binding, execution, or relational decoding fails.
-    pub fn find_first(
-        &self,
+    /// Returns an error when a placeholder is missing or unknown, when the
+    /// query fails, or when a row cannot be decoded.
+    pub fn find_first<'b>(
+        &'b self,
         connection: &mut impl Queryable,
-        params: impl IntoIterator<Item = drizzle_core::ParamBind<'q, MySQLValue<'q>>>,
-    ) -> Result<Option<<Relations as drizzle_core::query::BuildRow<Table::Select>>::Row>>
+        params: impl IntoIterator<Item = drizzle_core::ParamBind<'b, MySQLValue<'b>>>,
+    ) -> drizzle_core::error::Result<Option<Loaded<T, Rels, Cols>>>
     where
-        Table: drizzle_core::query::QueryTable,
-        for<'row> Table::Select: FromDrizzleRow<MySQLRow<'row, Row>>,
-        Relations: drizzle_core::query::BuildRow<Table::Select>,
-        Relations::Store: drizzle_core::query::DeserializeStore,
-    {
-        Ok(self.find_many(connection, params)?.into_iter().next())
-    }
-}
-
-#[cfg(feature = "query")]
-impl<'q, Table, Relations>
-    common::DrizzlePreparedQuery<
-        'q,
-        RelationalPrepared,
-        Table,
-        Relations,
-        drizzle_core::query::PartialColumns,
-    >
-{
-    /// Executes the prepared relational query and decodes every partial row.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if binding, execution, or relational decoding fails.
-    pub fn find_many(
-        &self,
-        connection: &mut impl Queryable,
-        params: impl IntoIterator<Item = drizzle_core::ParamBind<'q, MySQLValue<'q>>>,
-    ) -> Result<Vec<<Relations as drizzle_core::query::BuildRow<Table::PartialSelect>>::Row>>
-    where
-        Table: drizzle_core::query::QueryTable,
-        Table::PartialSelect: drizzle_core::query::FromJsonObject,
-        Relations: drizzle_core::query::BuildRow<Table::PartialSelect>,
-        Relations::Store: drizzle_core::query::DeserializeStore,
-    {
-        initialize_session(connection)?;
-        let (sql, values) = self.inner.bind(params)?;
-        let values = values.collect::<Vec<_>>();
-        let rows = query_request(connection, sql, &values)?;
-        QueryOutput::new(sql.to_owned(), values, rows)
-            .decode_relational_partial::<Table, Relations>()
-    }
-
-    /// Executes the prepared relational query and decodes its first partial row.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if binding, execution, or relational decoding fails.
-    pub fn find_first(
-        &self,
-        connection: &mut impl Queryable,
-        params: impl IntoIterator<Item = drizzle_core::ParamBind<'q, MySQLValue<'q>>>,
-    ) -> Result<Option<<Relations as drizzle_core::query::BuildRow<Table::PartialSelect>>::Row>>
-    where
-        Table: drizzle_core::query::QueryTable,
-        Table::PartialSelect: drizzle_core::query::FromJsonObject,
-        Relations: drizzle_core::query::BuildRow<Table::PartialSelect>,
-        Relations::Store: drizzle_core::query::DeserializeStore,
+        T: drizzle_core::query::QueryTable,
+        Cols: for<'r> DecodeRow<T, &'r MySQLRow<'r, Row>>,
+        Rels: drizzle_core::query::BuildRow<Cols::Model>,
+        Rels::Store: drizzle_core::query::DeserializeStore,
     {
         Ok(self.find_many(connection, params)?.into_iter().next())
     }
@@ -920,7 +663,7 @@ impl<Schema> Drizzle<mysql::PooledConn, Schema> {
 
 impl<Connection: Queryable, Schema> Drizzle<Connection, Schema>
 where
-    Schema: drizzle_core::traits::SQLSchemaImpl + Default,
+    Schema: drizzle_migrations::Schema,
 {
     /// Creates every schema object in dependency order.
     ///
@@ -929,12 +672,12 @@ where
     /// Returns an error if schema rendering, session initialization, or DDL
     /// execution fails.
     pub fn create(&mut self) -> Result<()> {
-        for statement in Schema::default().create_statements()? {
+        for statement in crate::builder::create_statements::<Schema>()? {
             self.ensure_session()?;
             if let Err(error) = execute_request(&mut self.connection, &statement, &[]) {
                 // Tables in a reference cycle are created with foreign-key
                 // checks off; never leave the session that way.
-                let restore = drizzle_mysql::common::RESTORE_FOREIGN_KEY_CHECKS;
+                let restore = drizzle_mysql::schema::RESTORE_FOREIGN_KEY_CHECKS;
                 let _ = execute_request(&mut self.connection, restore, &[]);
                 return Err(error);
             }
@@ -943,107 +686,14 @@ where
     }
 }
 
-impl<'db, 'q, Connection, Schema, State, Table, Mk, Rw, Grouped>
-    DrizzleBuilder<
-        'db,
-        Connection,
-        Schema,
-        QueryBuilder<'q, Schema, State, Table, Mk, Rw, Grouped>,
-        State,
-    >
-where
-    Connection: Queryable,
-{
-    /// Executes this statement through MySQL's prepared/binary protocol.
-    ///
-    /// Returns affected-row and last-insert-ID metadata from the server's OK
-    /// packet.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if session initialization or execution fails.
-    pub fn execute(self) -> Result<MySQLMutationResult>
-    where
-        State: builder::ExecutableState,
-    {
-        self.runner.execute_rendered(self.builder)
-    }
-
-    /// Executes this query and decodes every row using its inferred marker.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if execution or row decoding fails.
-    pub fn all<R, ScopeProof, AggProof>(self) -> Result<Vec<R>>
-    where
-        State: builder::ExecutableState,
-        for<'row> Mk: DecodeSelectedRef<&'row MySQLRow<'row, Row>, R>
-            + MarkerScopeValidFor<ScopeProof>
-            + StrictDecodeMarker
-            + MarkerColumnCountValid<MySQLRow<'row, Row>, Rw, R, ScopeProof>,
-        Mk: MarkerAggValidFor<Grouped, AggProof>,
-    {
-        self.runner
-            .query_rendered(self.builder)?
-            .decode_all::<Mk, R>()
-    }
-
-    /// Executes this query and returns a decoded iterator over its
-    /// materialized rows.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if execution or row decoding fails.
-    pub fn rows<ScopeProof, AggProof>(self) -> Result<Rows<Rw>>
-    where
-        State: builder::ExecutableState,
-        for<'row> Mk: MarkerScopeValidFor<ScopeProof>
-            + StrictDecodeMarker
-            + MarkerColumnCountValid<MySQLRow<'row, Row>, Rw, Rw, ScopeProof>,
-        Mk: MarkerAggValidFor<Grouped, AggProof>,
-        for<'row> Rw: FromDrizzleRow<MySQLRow<'row, Row>>,
-    {
-        Ok(self.runner.query_rendered(self.builder)?.rows::<Rw>())
-    }
-
-    /// Executes this query and decodes its first row.
-    ///
-    /// Returns `None` when no row matches. A query that always returns one
-    /// row (only aggregates, with no GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET
-    /// or set operation) returns the row itself, and fails with
-    /// [`DrizzleError::NotFound`](drizzle_core::error::DrizzleError::NotFound)
-    /// if the database returns none.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if execution or decoding fails.
-    pub fn get<R, ScopeProof, AggProof>(
-        self,
-    ) -> Result<drizzle_core::row::GetRow<Mk, Grouped, State, R>>
-    where
-        Mk: drizzle_core::row::QueryRows<Grouped, State>,
-        State: builder::ExecutableState,
-        for<'row> Mk: DecodeSelectedRef<&'row MySQLRow<'row, Row>, R>
-            + MarkerScopeValidFor<ScopeProof>
-            + StrictDecodeMarker
-            + MarkerColumnCountValid<MySQLRow<'row, Row>, Rw, R, ScopeProof>,
-        Mk: MarkerAggValidFor<Grouped, AggProof>,
-    {
-        let row = self
-            .runner
-            .query_first_rendered(self.builder)?
-            .decode_first::<Mk, R>()?;
-        drizzle_core::row::first_row::<Mk, Grouped, State, R>(row)
-    }
-
-    /// Detaches a reusable prepared query from this runner.
-    #[must_use]
-    pub fn prepare(self) -> prepared::PreparedStatement<'q, Mk, Rw, Grouped>
-    where
-        State: builder::ExecutableState,
-    {
-        prepared::PreparedStatement::new(drizzle_core::prepared::prepare_render(
-            &self.builder.into_sql(),
-        ))
-    }
+crate::builder::run::query_methods! {
+    impl[Connection: Queryable,] DrizzleBuilder<'_, Connection>, for<'r> &'r MySQLRow<'r, Row>, execute -> MySQLMutationResult;
+    /// The [`MySQLMutationResult`] also holds the last insert id.
+    execute;
+    all;
+    /// Every row is fetched before this returns, and decoded when it is read.
+    rows;
+    /// Rows after the first are ignored; add `.limit(1)` to a query that could
+    /// match many.
+    get;
 }

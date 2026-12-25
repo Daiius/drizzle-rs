@@ -372,3 +372,50 @@ fn test_fromrow_raw_identifier_field_reads_unprefixed_column(db: &mut TestDb<Fro
     let row: RawTypeName = query.get().expect("a row");
     assert_eq!(row.r#type, "kind");
 }
+
+#[derive(SQLiteFromRow, Debug, PartialEq)]
+#[from(FromRowRaw)]
+struct RawRow {
+    id: i32,
+    #[column(FromRowRaw::r#type)]
+    kind: String,
+}
+
+/// Raw SQL can select the columns in any order, and undecoded.
+#[drizzle::test]
+fn a_raw_query_reads_the_fields_by_name(db: &mut TestDb<FromRowRawSchema>) {
+    let FromRowRawSchema { fromrow_raw } = schema;
+    db.insert(fromrow_raw)
+        .values([InsertFromRowRaw::new("kind").with_id(1)])
+        .execute();
+
+    let query = "SELECT type AS kind, id FROM fromrow_raw";
+    let rows: Vec<drizzle::sqlite::row::SQLiteRow> = db.all(SQL::raw(query));
+    assert_eq!(rows[0].get::<String>(0).expect("text"), "kind");
+    // Turso's rows have no names.
+    if !rows[0].columns().is_empty() {
+        let rows: Vec<RawRow> = db.all(SQL::raw(query));
+        let kind = "kind".to_string();
+        assert_eq!(rows, [RawRow { id: 1, kind }]);
+    }
+}
+
+/// A `macro_rules!` fragment is a column too.
+macro_rules! row_of {
+    ($row:ident, $column:expr) => {
+        #[derive(SQLiteFromRow, Debug, PartialEq)]
+        struct $row {
+            #[column($column)]
+            kind: String,
+        }
+    };
+}
+row_of!(FragmentRow, FromRowRaw::r#type);
+
+#[test]
+fn a_fragment_names_a_column() {
+    use drizzle::core::ToSQL;
+
+    let sql = FragmentRow::Select.to_sql().sql();
+    assert!(sql.contains(r#""fromrow_raw"."type""#), "{sql}");
+}

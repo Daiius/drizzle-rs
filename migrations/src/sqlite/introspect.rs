@@ -121,7 +121,7 @@ pub fn assemble_ddl(raw: RawIntrospection) -> super::SQLiteDDL {
     // Each table's CREATE TABLE text, parsed once, for what the PRAGMAs do
     // not report: generated expressions, collations, CHECK constraints and
     // constraint names.
-    let parsed_sql: HashMap<String, super::table_sql::ParsedTableSql> = table_sql_map
+    let mut parsed_sql: HashMap<String, super::table_sql::ParsedTableSql> = table_sql_map
         .iter()
         .filter_map(|(table, sql)| {
             super::table_sql::parse_table_sql(sql).map(|parsed| (table.clone(), parsed))
@@ -171,18 +171,22 @@ pub fn assemble_ddl(raw: RawIntrospection) -> super::SQLiteDDL {
             unique.name = name.clone().into();
         }
     }
-    for foreign_key in &mut foreign_keys {
-        if let Some((name, _)) = parsed_sql
-            .get(foreign_key.table.as_ref())
-            .and_then(|parsed| {
-                parsed
-                    .foreign_keys
-                    .iter()
-                    .find(|(_, columns)| same_columns(columns, &foreign_key.columns))
-            })
-        {
-            foreign_key.name_explicit = foreign_key.name.as_ref() != name.as_str();
-            foreign_key.name = name.clone().into();
+    // The PRAGMA lists a table's foreign keys from the last to the first.
+    for foreign_key in foreign_keys.iter_mut().rev() {
+        let Some(parsed) = parsed_sql.get_mut(foreign_key.table.as_ref()) else {
+            continue;
+        };
+        let written = parsed
+            .foreign_keys
+            .iter()
+            .position(|written| same_columns(&written.columns, &foreign_key.columns));
+        let Some(written) = written.map(|at| parsed.foreign_keys.remove(at)) else {
+            continue;
+        };
+        foreign_key.initially_deferred = written.initially_deferred;
+        if let Some(name) = written.name {
+            foreign_key.name_explicit = foreign_key.name != name;
+            foreign_key.name = name.into();
         }
     }
 
@@ -947,80 +951,8 @@ pub fn process_foreign_keys(raw_fks: &[RawForeignKey]) -> Vec<ForeignKey> {
                 columns_to: Cow::Owned(columns_to_cow),
                 on_update: Some(first.on_update.clone().into()),
                 on_delete: Some(first.on_delete.clone().into()),
+                initially_deferred: false,
             })
-        })
-        .collect()
-}
-
-/// Create primary key constraint from column info
-///
-/// Note: Primary keys are now extracted directly in `process_columns()` along with columns
-/// since the raw column info contains pk field
-pub fn create_primary_key(table: &str, pk_columns: Vec<String>) -> PrimaryKey {
-    use std::borrow::Cow;
-
-    let name = super::ddl::name_for_pk(table);
-    let columns_cow: Vec<Cow<'static, str>> = pk_columns.into_iter().map(Cow::Owned).collect();
-
-    PrimaryKey {
-        table: table.to_string().into(),
-        name: name.into(),
-        name_explicit: false,
-        columns: Cow::Owned(columns_cow),
-    }
-}
-
-/// Create a unique constraint from parsed info
-pub fn create_unique_constraint(
-    table: &str,
-    name: &str,
-    columns: Vec<String>,
-    name_explicit: bool,
-) -> UniqueConstraint {
-    use std::borrow::Cow;
-
-    let columns_cow: Vec<Cow<'static, str>> = columns.into_iter().map(Cow::Owned).collect();
-
-    UniqueConstraint {
-        table: Cow::Owned(table.to_string()),
-        name: Cow::Owned(name.to_string()),
-        name_explicit,
-        columns: Cow::Owned(columns_cow),
-    }
-}
-
-/// Extract unique constraints from parsed table info
-#[must_use]
-pub fn process_unique_constraints_from_parsed(
-    table: &str,
-    parsed_uniques: &[super::ddl::ParsedUnique],
-) -> Vec<UniqueConstraint> {
-    use std::borrow::Cow;
-
-    parsed_uniques
-        .iter()
-        .map(|parsed| {
-            let columns_refs: Vec<&str> = parsed
-                .columns
-                .iter()
-                .map(std::string::String::as_str)
-                .collect();
-            let (name, name_explicit) = parsed.name.as_ref().map_or_else(
-                || (super::ddl::name_for_unique(table, &columns_refs), false),
-                |n| (n.clone(), true),
-            );
-            let columns_cow: Vec<Cow<'static, str>> = parsed
-                .columns
-                .iter()
-                .map(|c| Cow::Owned(c.clone()))
-                .collect();
-
-            UniqueConstraint {
-                table: table.to_string().into(),
-                name: name.into(),
-                name_explicit,
-                columns: Cow::Owned(columns_cow),
-            }
         })
         .collect()
 }
@@ -1171,8 +1103,9 @@ pub mod queries {
     /// Query all foreign keys in one round trip.
     ///
     /// `REFERENCES parent` without a column list targets the parent's
-    /// primary key, and the pragma reports its `to` as NULL; the key's
-    /// `seq`-th column is then the parent's `seq`-th primary key column.
+    /// primary key, and the pragma reports its `to` as NULL (Turso: as an
+    /// empty string); the key's `seq`-th column is then the parent's `seq`-th
+    /// primary key column.
     pub const FOREIGN_KEYS_QUERY: &str = r#"
         SELECT
             m.name AS "table",
@@ -1181,7 +1114,7 @@ pub mod queries {
             p."table" AS to_table,
             p."from" AS from_column,
             COALESCE(
-                p."to",
+                NULLIF(p."to", ''),
                 (SELECT t.name FROM pragma_table_info(p."table") AS t WHERE t.pk = p.seq + 1)
             ) AS to_column,
             p.on_update,

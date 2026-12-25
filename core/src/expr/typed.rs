@@ -9,6 +9,7 @@ use crate::traits::{SQLParam, ToSQL};
 use crate::types::DataType;
 
 use super::{Agg, AggregateKind, Expr, NonNull, Null, Nullability, Scalar};
+use crate::scope::Aggregated;
 
 /// A SQL fragment together with its type information.
 ///
@@ -91,16 +92,6 @@ impl<'a, V: SQLParam, T: DataType, N: Nullability, A: AggregateKind, S> SQLExpr<
     #[must_use]
     pub fn nullable(self) -> SQLExpr<'a, V, T, Null, A, S> {
         self.with_nullability::<Null>()
-    }
-
-    /// Changes the aggregate marker.
-    #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn with_aggregation<A2: AggregateKind>(self) -> SQLExpr<'a, V, T, N, A2, S> {
-        SQLExpr {
-            sql: self.sql,
-            _ty: PhantomData,
-        }
     }
 
     /// Changes the SQL type marker.
@@ -191,10 +182,10 @@ pub type ScalarExpr<'a, V, T> = SQLExpr<'a, V, T, NonNull, Scalar>;
 pub type NullableExpr<'a, V, T> = SQLExpr<'a, V, T, Null, Scalar>;
 
 /// A non-null, aggregate [`SQLExpr`].
-pub type AggExpr<'a, V, T> = SQLExpr<'a, V, T, NonNull, Agg>;
+pub type AggExpr<'a, V, T> = SQLExpr<'a, V, T, NonNull, Agg, Aggregated<()>>;
 
 /// A nullable, aggregate [`SQLExpr`].
-pub type NullableAggExpr<'a, V, T> = SQLExpr<'a, V, T, Null, Agg>;
+pub type NullableAggExpr<'a, V, T> = SQLExpr<'a, V, T, Null, Agg, Aggregated<()>>;
 
 // =============================================================================
 // Display Implementation

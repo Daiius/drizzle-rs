@@ -36,22 +36,19 @@ struct PgAliasResult {
 
 #[test]
 fn conditional_cross_join_renders_portable_inner_join() {
-    struct JoinedSimple;
-    impl drizzle::core::Tag for JoinedSimple {
-        const NAME: &'static str = "joined_simple";
-    }
+    tag!(JoinedSimple, "joined_simple");
 
     let SimpleSchema { simple } = SimpleSchema::new();
     let joined = Simple::alias::<JoinedSimple>();
     let sql = drizzle::postgres::builder::QueryBuilder::new::<SimpleSchema>()
         .select(simple.id)
         .from(simple)
-        .cross_join((joined, eq(simple.id, joined.id)))
+        .cross_join(joined)
         .to_sql();
 
     assert_eq!(
         sql.sql(),
-        r#"SELECT "simple"."id" FROM "simple" INNER JOIN "simple" AS "joined_simple" ON "simple"."id" = "joined_simple"."id""#
+        r#"SELECT "simple"."id" FROM "simple" CROSS JOIN "simple" AS "joined_simple""#
     );
 }
 
@@ -83,7 +80,7 @@ fn select_with_cast_sql_generation(db: &mut TestDb<SimpleSchema>) {
 
     assert_eq!(
         stmt.to_sql().sql(),
-        r#"SELECT CAST ("simple"."id" AS INTEGER) AS "id_int" FROM "simple""#
+        r#"SELECT CAST("simple"."id" AS INTEGER) AS "id_int" FROM "simple""#
     );
 }
 
@@ -381,29 +378,23 @@ fn cte_after_join(db: &mut TestDb<SimpleSchema>) {
     db.insert(simple).values(test_data).execute();
 
     let results: Vec<SelectSimple> = {
-        struct SimpleTag;
-        impl drizzle::core::Tag for SimpleTag {
-            const NAME: &'static str = "simple_alias";
-        }
-        struct JoinedSimpleTag;
-        impl drizzle::core::Tag for JoinedSimpleTag {
-            const NAME: &'static str = "joined_simple";
-        }
+        tag!(SimpleTag, "simple_alias");
+        tag!(JoinedSimpleTag, "joined_simple");
 
         let simple_alias = Simple::alias::<SimpleTag>();
         let builder = drizzle::postgres::builder::QueryBuilder::new::<SimpleSchema>();
         let join_cond = eq(simple.id, simple_alias.id);
-        let joined_simple: drizzle_postgres::builder::CTEView<'static, _, _> = builder
+        let joined_simple = builder
             .select((simple.id, simple.name))
             .from(simple)
             .join((simple_alias, join_cond))
-            .into_cte::<JoinedSimpleTag>();
-        let joined_alias = joined_simple.table;
+            .into_cte(JoinedSimpleTag);
+        let (id, name) = joined_simple.fields();
 
         db.with(&joined_simple)
-            .select((joined_alias.id, joined_alias.name))
+            .select((id, name))
             .from(&joined_simple)
-            .order_by([asc(joined_alias.id)])
+            .order_by([asc(id)])
             .all()
     };
 
@@ -425,25 +416,22 @@ fn cte_after_order_limit_offset(db: &mut TestDb<SimpleSchema>) {
     db.insert(simple).values(test_data).execute();
 
     let results: Vec<SelectSimple> = {
-        struct PagedSimpleTag;
-        impl drizzle::core::Tag for PagedSimpleTag {
-            const NAME: &'static str = "paged_simple";
-        }
+        tag!(PagedSimpleTag, "paged_simple");
 
         let builder = drizzle::postgres::builder::QueryBuilder::new::<SimpleSchema>();
-        let paged_simple: drizzle_postgres::builder::CTEView<'static, _, _> = builder
+        let paged_simple = builder
             .select((simple.id, simple.name))
             .from(simple)
             .order_by([asc(simple.id)])
             .limit(2)
             .offset(1)
-            .into_cte::<PagedSimpleTag>();
-        let paged_alias = paged_simple.table;
+            .into_cte(PagedSimpleTag);
+        let (id, name) = paged_simple.fields();
 
         db.with(&paged_simple)
-            .select((paged_alias.id, paged_alias.name))
+            .select((id, name))
             .from(&paged_simple)
-            .order_by([asc(paged_alias.id)])
+            .order_by([asc(id)])
             .all()
     };
 
@@ -456,15 +444,9 @@ fn cte_after_order_limit_offset(db: &mut TestDb<SimpleSchema>) {
 fn derived_lateral_sql(db: &mut TestDb<SimpleSchema>) {
     let SimpleSchema { simple } = schema;
 
-    struct LateralInner;
-    impl drizzle::core::Tag for LateralInner {
-        const NAME: &'static str = "lateral_inner";
-    }
+    tag!(LateralInner, "lateral_inner");
 
-    struct LateralSimple;
-    impl drizzle::core::Tag for LateralSimple {
-        const NAME: &'static str = "lateral_simple";
-    }
+    tag!(LateralSimple, "lateral_simple");
 
     let lateral_inner = Simple::alias::<LateralInner>();
     let lateral = db
@@ -1135,10 +1117,8 @@ fn get_after_a_set_operation_and_order_by_is_an_option(db: &mut TestDb<SimpleSch
     assert_eq!(removed, None);
 }
 
-/// No matching row is `None`, as on every other driver; more than one row
-/// is still an error.
 #[drizzle::test]
-fn get_without_a_matching_row_is_none(db: &mut TestDb<SimpleSchema>) {
+fn get_reads_the_first_row_if_there_is_one(db: &mut TestDb<SimpleSchema>) {
     let SimpleSchema { simple } = schema;
 
     let missing: Option<SelectSimple> =
@@ -1151,8 +1131,8 @@ fn get_without_a_matching_row_is_none(db: &mut TestDb<SimpleSchema>) {
     db.insert(simple)
         .values([InsertSimple::new("a"), InsertSimple::new("b")])
         .execute();
-    let several: drizzle::Result<Option<SelectSimple>> = result!(db.select(()).from(simple).get());
-    assert!(several.is_err(), "{several:?}");
+    let first: Option<SelectSimple> = db.select(()).from(simple).order_by(simple.name).get();
+    assert_eq!(first.unwrap().name, "a");
 }
 
 #[drizzle::test]
@@ -1297,4 +1277,22 @@ fn every_column_is_named_in_returning_and_distinct_on(db: &mut TestDb<SimpleSche
     );
     let rows: Vec<SelectSimple> = stmt.all();
     assert_eq!(rows[0].name, "beta");
+}
+
+#[drizzle::test(postgres)]
+fn distinct_on_is_ordered_by_a_column_it_does_not_select(db: &mut TestDb<SimpleSchema>) {
+    let SimpleSchema { simple } = schema;
+    db.insert(simple)
+        .values([
+            InsertSimple::new("a").with_id(1),
+            InsertSimple::new("a").with_id(3),
+            InsertSimple::new("b").with_id(2),
+        ])
+        .execute();
+    let latest: Vec<(String,)> = db
+        .select_distinct_on(simple.name, (simple.name,))
+        .from(simple)
+        .order_by((asc(simple.name), desc(simple.id)))
+        .all();
+    assert_eq!(latest, [("a".to_owned(),), ("b".to_owned(),)]);
 }

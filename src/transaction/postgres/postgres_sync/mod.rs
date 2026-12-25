@@ -1,5 +1,4 @@
 use drizzle_core::error::{DrizzleError, QueryContext};
-use drizzle_core::traits::ToSQL;
 use drizzle_postgres::builder::{DeleteInitial, InsertInitial, SelectInitial, UpdateInitial};
 use drizzle_postgres::traits::PostgresTable;
 use postgres::fallible_iterator::FallibleIterator;
@@ -26,20 +25,16 @@ use crate::transaction::postgres::{EXPORT_SNAPSHOT_SQL, exported_snapshot};
 use drizzle_postgres::values::PostgresValue;
 use smallvec::SmallVec;
 
-#[cfg(feature = "query")]
 use crate::builder::postgres::common;
-use crate::builder::postgres::postgres_sync::{
-    Rows, postgres_sync_materialize_params as materialize_params, prepared::StatementCache,
-};
-use crate::builder::postgres::prepared_common::unnamed;
-#[cfg(feature = "query")]
-use drizzle_core::query::{DeserializeStore, FromJsonObject as _};
+use crate::builder::postgres::postgres_sync::{Rows, prepared::StatementCache};
+use crate::builder::postgres::prepared_common::{named::params as materialize_params, unnamed};
+use crate::builder::postgres::run::blocking as run;
 
 /// A query being built inside a [`Transaction`]. It has the same clause
 /// methods as the connection's builder; run it with `.execute()`, `.all()`,
 /// `.get()`, or `.rows()`.
 pub type TransactionBuilder<'tx, 'conn, Schema, Builder, State> =
-    crate::transaction::postgres::typestate::TransactionBuilder<
+    crate::builder::postgres::common::DrizzleBuilder<
         'tx,
         &'tx Transaction<'conn, Schema>,
         Schema,
@@ -49,8 +44,6 @@ pub type TransactionBuilder<'tx, 'conn, Schema, Builder, State> =
 
 use crate::builder::postgres::postgres_sync::prepared;
 use drizzle_core::prepared::prepare_render;
-
-crate::drizzle_tx_prepare_impl!('conn);
 
 /// An open PostgreSQL transaction, passed to the closure given to
 /// `transaction`.
@@ -98,65 +91,6 @@ impl<'conn, Schema> Transaction<'conn, Schema> {
             statement_cache,
             pooler,
         }
-    }
-
-    /// Runs the statement and returns the number of rows it changed: an
-    /// unnamed statement in pooler mode, else the connection's cached one.
-    fn run_execute(
-        &self,
-        sql: &str,
-        params: &[&PostgresValue<'_>],
-    ) -> drizzle_core::error::Result<u64> {
-        let mut tx_ref = self.tx.borrow_mut();
-        let tx = tx_ref.as_mut().ok_or_else(tx_consumed_error)?;
-        let result = if self.pooler {
-            tx.execute_typed(sql, &unnamed::params(params))
-        } else {
-            let (param_types, param_refs) = materialize_params(params);
-            self.statement_cache
-                .transaction_statement(self.client_id, tx, sql, &param_types)
-                .and_then(|statement| tx.execute(&statement, &param_refs[..]))
-        };
-        result.map_err(|error| self.statement_error(error, sql, params))
-    }
-
-    /// Runs the query and returns its rows, like [`Self::run_execute`].
-    fn run_query(
-        &self,
-        sql: &str,
-        params: &[&PostgresValue<'_>],
-    ) -> drizzle_core::error::Result<Vec<Row>> {
-        let mut tx_ref = self.tx.borrow_mut();
-        let tx = tx_ref.as_mut().ok_or_else(tx_consumed_error)?;
-        let result = if self.pooler {
-            tx.query_typed(sql, &unnamed::params(params))
-        } else {
-            let (param_types, param_refs) = materialize_params(params);
-            self.statement_cache
-                .transaction_statement(self.client_id, tx, sql, &param_types)
-                .and_then(|statement| tx.query(&statement, &param_refs[..]))
-        };
-        result.map_err(|error| self.statement_error(error, sql, params))
-    }
-
-    /// Runs the query and returns its row, failing on more than one, like
-    /// [`Self::run_execute`].
-    fn run_query_opt(
-        &self,
-        sql: &str,
-        params: &[&PostgresValue<'_>],
-    ) -> drizzle_core::error::Result<Option<Row>> {
-        let mut tx_ref = self.tx.borrow_mut();
-        let tx = tx_ref.as_mut().ok_or_else(tx_consumed_error)?;
-        let result = if self.pooler {
-            tx.query_typed_opt(sql, &unnamed::params(params))
-        } else {
-            let (param_types, param_refs) = materialize_params(params);
-            self.statement_cache
-                .transaction_statement(self.client_id, tx, sql, &param_types)
-                .and_then(|statement| tx.query_opt(&statement, &param_refs[..]))
-        };
-        result.map_err(|error| self.statement_error(error, sql, params))
     }
 
     /// Returns the schema value the database handle was created with.
@@ -300,102 +234,20 @@ impl<'conn, Schema> Transaction<'conn, Schema> {
         )
     }
 
-    postgres_transaction_constructors!('conn);
+    crate::builder::postgres::common::postgres_start_methods!(&'db Self);
 
-    /// Runs any SQL value, such as a raw [`sql!`](crate::sql) fragment, inside
-    /// the transaction and returns the number of rows it changed.
-    ///
-    /// Prefer the builder's own `.execute()`. This method skips the builder's
-    /// compile-time checks.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the server rejects the statement.
-    /// A server error aborts a PostgreSQL transaction: later statements fail,
-    /// and it rolls back instead of committing.
-    pub fn execute<'q, T>(&self, query: T) -> drizzle_core::error::Result<u64>
-    where
-        T: ToSQL<'q, PostgresValue<'q>>,
-    {
-        #[cfg(feature = "profiling")]
-        drizzle_core::drizzle_profile_scope!("postgres.sync", "tx.execute");
-        let query_sql = query.to_sql();
-        let (sql, params) = query_sql.build();
-        drizzle_core::drizzle_trace_query!(&sql, params.len());
-
-        #[cfg(feature = "profiling")]
-        drizzle_core::drizzle_profile_scope!("postgres.sync", "tx.execute.db");
-        self.run_execute(&sql, &params)
+    crate::builder::run::statement_methods! {
+        PostgresValue, for<'r> &'r Row;
+        execute;
+        all;
+        /// Every row is fetched before this returns, and decoded when it is read.
+        rows;
+        /// Rows after the first are ignored; add `.limit(1)` to a query that could
+        /// match many.
+        get;
     }
 
-    /// Runs any SQL value inside the transaction and decodes every row into
-    /// `R` with `TryFrom<&Row>`, skipping the builder's compile-time checks.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the query fails or a row cannot be decoded into
-    /// `R`.
-    pub fn all<'q, T, R, C>(&self, query: T) -> drizzle_core::error::Result<C>
-    where
-        R: for<'r> TryFrom<&'r Row>,
-        for<'r> <R as TryFrom<&'r Row>>::Error: Into<drizzle_core::error::DrizzleError>,
-        T: ToSQL<'q, PostgresValue<'q>>,
-        C: std::iter::FromIterator<R>,
-    {
-        self.rows(query)?
-            .collect::<drizzle_core::error::Result<C>>()
-    }
-
-    /// Runs any SQL value inside the transaction and returns its rows, fetched
-    /// up front and decoded into `R` as you iterate.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the query fails. Decoding errors surface per row.
-    pub fn rows<'q, T, R>(&self, query: T) -> drizzle_core::error::Result<Rows<R>>
-    where
-        R: for<'r> TryFrom<&'r Row>,
-        for<'r> <R as TryFrom<&'r Row>>::Error: Into<drizzle_core::error::DrizzleError>,
-        T: ToSQL<'q, PostgresValue<'q>>,
-    {
-        #[cfg(feature = "profiling")]
-        drizzle_core::drizzle_profile_scope!("postgres.sync", "tx.all");
-        let sql = query.to_sql();
-        let (sql_str, params) = sql.build();
-        drizzle_core::drizzle_trace_query!(&sql_str, params.len());
-
-        let rows = self.run_query(&sql_str, &params)?;
-
-        Ok(Rows::new(rows))
-    }
-
-    /// Runs any SQL value inside the transaction and decodes its single row
-    /// into `R`.
-    ///
-    /// Returns `None` when no row matches.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the query returns several rows,
-    /// when it fails, or when the row cannot be
-    /// decoded into `R`.
-    pub fn get<'q, T, R>(&self, query: T) -> drizzle_core::error::Result<Option<R>>
-    where
-        R: for<'r> TryFrom<&'r Row>,
-        for<'r> <R as TryFrom<&'r Row>>::Error: Into<drizzle_core::error::DrizzleError>,
-        T: ToSQL<'q, PostgresValue<'q>>,
-    {
-        #[cfg(feature = "profiling")]
-        drizzle_core::drizzle_profile_scope!("postgres.sync", "tx.get");
-        let sql = query.to_sql();
-        let (sql_str, params) = sql.build();
-        drizzle_core::drizzle_trace_query!(&sql_str, params.len());
-
-        let row = self.run_query_opt(&sql_str, &params)?;
-
-        row.map(|row| R::try_from(&row).map_err(Into::into))
-            .transpose()
-    }
+    crate::builder::postgres::common::postgres_setting_method!(transaction [] []);
 
     /// Starts a relational query inside this transaction, like the database
     /// handle's `query`. It sees the transaction's uncommitted writes.
@@ -404,22 +256,7 @@ impl<'conn, Schema> Transaction<'conn, Schema> {
     where
         T: drizzle_core::query::QueryTable,
     {
-        common::DrizzleQueryBuilder {
-            runner: self,
-            builder: drizzle_core::query::QueryBuilder::new(),
-            _schema: PhantomData,
-        }
-    }
-
-    #[cfg(feature = "query")]
-    fn relational_rows<'q>(
-        &self,
-        query: &drizzle_core::sql::SQL<'q, PostgresValue<'q>>,
-    ) -> drizzle_core::error::Result<Vec<Row>> {
-        let (sql, params) = query.build();
-        drizzle_core::drizzle_trace_query!(&sql, params.len());
-
-        self.run_query(&sql, &params)
+        common::DrizzleQueryBuilder::new(self)
     }
 
     /// Commits the transaction.
@@ -441,392 +278,67 @@ impl<'conn, Schema> Transaction<'conn, Schema> {
     }
 }
 
-#[cfg(feature = "query")]
-impl<Schema> common::RelationalPreparedDriver for &Transaction<'_, Schema> {
+impl<Schema> crate::builder::prepared::Prepares for &Transaction<'_, Schema> {
     type PreparedDriver = postgres::Client;
 }
 
-// AllColumns: read base from individual row columns via TryFrom<Row>
 #[cfg(feature = "query")]
-impl<'db, 'a, 'conn, Schema, T, Rels, Cl>
-    common::DrizzleQueryBuilder<
-        'db,
-        'a,
-        &'db Transaction<'conn, Schema>,
-        Schema,
-        T,
-        Rels,
-        drizzle_core::query::AllColumns,
-        Cl,
-    >
-{
-    /// Runs the relational query and returns every root row with its loaded
-    /// relations.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the query fails or a row cannot be decoded.
-    pub fn find_many(
-        self,
-    ) -> drizzle_core::error::Result<
-        Vec<
-            <Rels as drizzle_core::query::BuildRow<
-                <T as drizzle_core::query::QueryTable>::Select,
-            >>::Row,
-        >,
-    >
-    where
-        T: drizzle_core::query::QueryTable,
-        <T as drizzle_core::query::QueryTable>::Select: for<'r> TryFrom<&'r Row>,
-        for<'r> <<T as drizzle_core::query::QueryTable>::Select as TryFrom<&'r Row>>::Error:
-            Into<drizzle_core::error::DrizzleError>,
-        Rels: drizzle_core::query::BuildRow<<T as drizzle_core::query::QueryTable>::Select>
-            + drizzle_core::query::RenderRelations<'a, PostgresValue<'a>>,
-        <Rels as drizzle_core::query::BuildStore>::Store: drizzle_core::query::DeserializeStore,
-    {
-        let num_base_cols = T::COLUMN_NAMES.len();
-        let builder = self.builder;
-        let mut rendered = Vec::new();
-        builder.relations.render_into(&mut rendered);
-        let query_sql = drizzle_core::query::build_query_sql(
-            T::TABLE,
-            T::COLUMN_NAMES,
-            T::BLOB_COLUMNS,
-            T::JSON_PROJECTIONS,
-            rendered,
-            builder.where_sql,
-            builder.order_by_sql,
-            builder.limit,
-            builder.offset,
-            false,
-        );
-        let rows = self.runner.relational_rows(&query_sql)?;
-        let mut results = Vec::with_capacity(rows.len());
+crate::builder::relational::relational_finders! {
+    impl['conn, Schema] PostgresValue<'q>, &'db Transaction<'conn, Schema>, for<'r> &'r Row
+}
 
-        for row in &rows {
-            let base = <T as drizzle_core::query::QueryTable>::Select::try_from(row)
-                .map_err(Into::into)?;
+// An unnamed statement in pooler mode, else the connection's cached one.
+impl<Schema> run::Runner for Transaction<'_, Schema> {
+    type Row = Row;
 
-            let mut rel_col = num_base_cols;
-            let mut next_rel = || {
-                let json: Option<String> = row.get(rel_col);
-                rel_col += 1;
-                Ok(json)
-            };
-            let store =
-                <Rels as drizzle_core::query::BuildStore>::Store::from_json_columns(&mut next_rel)?;
+    fn run_execute(
+        &self,
+        sql: &str,
+        params: &[&PostgresValue<'_>],
+    ) -> drizzle_core::error::Result<u64> {
+        #[cfg(feature = "profiling")]
+        drizzle_core::drizzle_profile_scope!("postgres.sync", "tx.execute");
+        let mut tx_ref = self.tx.borrow_mut();
+        let tx = tx_ref.as_mut().ok_or_else(tx_consumed_error)?;
+        let result = if self.pooler {
+            tx.execute_typed(sql, &unnamed::params(params))
+        } else {
+            let (param_types, param_refs) = materialize_params(params);
+            self.statement_cache
+                .transaction_statement(self.client_id, tx, sql, &param_types)
+                .and_then(|statement| tx.execute(&statement, &param_refs[..]))
+        };
+        result.map_err(|error| self.statement_error(error, sql, params))
+    }
 
-            results.push(<Rels as drizzle_core::query::BuildRow<_>>::assemble(
-                base, store,
-            ));
-        }
-
-        Ok(results)
+    fn run_query(
+        &self,
+        sql: &str,
+        params: &[&PostgresValue<'_>],
+    ) -> drizzle_core::error::Result<Vec<Row>> {
+        #[cfg(feature = "profiling")]
+        drizzle_core::drizzle_profile_scope!("postgres.sync", "tx.query");
+        let mut tx_ref = self.tx.borrow_mut();
+        let tx = tx_ref.as_mut().ok_or_else(tx_consumed_error)?;
+        let result = if self.pooler {
+            tx.query_typed(sql, &unnamed::params(params))
+        } else {
+            let (param_types, param_refs) = materialize_params(params);
+            self.statement_cache
+                .transaction_statement(self.client_id, tx, sql, &param_types)
+                .and_then(|statement| tx.query(&statement, &param_refs[..]))
+        };
+        result.map_err(|error| self.statement_error(error, sql, params))
     }
 }
 
-// AllColumns find_first: requires no LIMIT set yet (internally adds LIMIT 1)
-#[cfg(feature = "query")]
-impl<'db, 'a, 'conn, Schema, T, Rels, W, Ord>
-    common::DrizzleQueryBuilder<
-        'db,
-        'a,
-        &'db Transaction<'conn, Schema>,
-        Schema,
-        T,
-        Rels,
-        drizzle_core::query::AllColumns,
-        drizzle_core::query::Clauses<W, Ord, drizzle_core::query::NoLimit>,
-    >
-{
-    /// Runs the relational query with `LIMIT 1` and returns the first root row,
-    /// or `None` when nothing matches.
-    ///
-    /// Available only while no `.limit(..)` is set.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the query fails or the row cannot be decoded.
-    pub fn find_first(
-        self,
-    ) -> drizzle_core::error::Result<
-        Option<
-            <Rels as drizzle_core::query::BuildRow<
-                <T as drizzle_core::query::QueryTable>::Select,
-            >>::Row,
-        >,
-    >
-    where
-        T: drizzle_core::query::QueryTable,
-        <T as drizzle_core::query::QueryTable>::Select: for<'r> TryFrom<&'r Row>,
-        for<'r> <<T as drizzle_core::query::QueryTable>::Select as TryFrom<&'r Row>>::Error:
-            Into<drizzle_core::error::DrizzleError>,
-        Rels: drizzle_core::query::BuildRow<<T as drizzle_core::query::QueryTable>::Select>
-            + drizzle_core::query::RenderRelations<'a, PostgresValue<'a>>,
-        <Rels as drizzle_core::query::BuildStore>::Store: drizzle_core::query::DeserializeStore,
-    {
-        Ok(self.limit(1).find_many()?.into_iter().next())
-    }
+crate::builder::run::query_methods! {
+    impl[] TransactionBuilder<'_, '_>, for<'r> &'r Row;
+    execute;
+    all;
+    /// Every row is fetched before this returns, and decoded when it is read.
+    rows;
+    /// Rows after the first are ignored; add `.limit(1)` to a query that could
+    /// match many.
+    get;
 }
-
-// PartialColumns: read base from a single JSON "__base" column via FromJsonObject
-#[cfg(feature = "query")]
-impl<'db, 'a, 'conn, Schema, T, Rels, Cl>
-    common::DrizzleQueryBuilder<
-        'db,
-        'a,
-        &'db Transaction<'conn, Schema>,
-        Schema,
-        T,
-        Rels,
-        drizzle_core::query::PartialColumns,
-        Cl,
-    >
-{
-    /// Runs the relational query and returns every root row with its loaded
-    /// relations, in the table's `PartialSelect*` shape.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the query fails or a row cannot be decoded.
-    pub fn find_many(
-        self,
-    ) -> drizzle_core::error::Result<
-        Vec<
-            <Rels as drizzle_core::query::BuildRow<
-                <T as drizzle_core::query::QueryTable>::PartialSelect,
-            >>::Row,
-        >,
-    >
-    where
-        T: drizzle_core::query::QueryTable,
-        <T as drizzle_core::query::QueryTable>::PartialSelect: drizzle_core::query::FromJsonObject,
-        Rels: drizzle_core::query::BuildRow<<T as drizzle_core::query::QueryTable>::PartialSelect>
-            + drizzle_core::query::RenderRelations<'a, PostgresValue<'a>>,
-        <Rels as drizzle_core::query::BuildStore>::Store: drizzle_core::query::DeserializeStore,
-    {
-        let builder = self.builder;
-        let column_names = &builder.cols.columns;
-        let mut rendered = Vec::new();
-        builder.relations.render_into(&mut rendered);
-        let col_refs: Vec<&str> = column_names.clone();
-        let query_sql = drizzle_core::query::build_query_sql(
-            T::TABLE,
-            &col_refs,
-            T::BLOB_COLUMNS,
-            T::JSON_PROJECTIONS,
-            rendered,
-            builder.where_sql,
-            builder.order_by_sql,
-            builder.limit,
-            builder.offset,
-            true,
-        );
-        let rows = self.runner.relational_rows(&query_sql)?;
-        let mut results = Vec::with_capacity(rows.len());
-
-        for row in &rows {
-            let base_json: String = row.get(0);
-            let base = <T as drizzle_core::query::QueryTable>::PartialSelect::from_json_str(
-                &base_json, "base",
-            )?;
-
-            let mut rel_col = 1usize;
-            let mut next_rel = || {
-                let json: Option<String> = row.get(rel_col);
-                rel_col += 1;
-                Ok(json)
-            };
-            let store =
-                <Rels as drizzle_core::query::BuildStore>::Store::from_json_columns(&mut next_rel)?;
-
-            results.push(<Rels as drizzle_core::query::BuildRow<_>>::assemble(
-                base, store,
-            ));
-        }
-
-        Ok(results)
-    }
-}
-
-// PartialColumns find_first: requires no LIMIT set yet
-#[cfg(feature = "query")]
-impl<'db, 'a, 'conn, Schema, T, Rels, W, Ord>
-    common::DrizzleQueryBuilder<
-        'db,
-        'a,
-        &'db Transaction<'conn, Schema>,
-        Schema,
-        T,
-        Rels,
-        drizzle_core::query::PartialColumns,
-        drizzle_core::query::Clauses<W, Ord, drizzle_core::query::NoLimit>,
-    >
-{
-    /// Runs the relational query with `LIMIT 1` and returns the first root row,
-    /// or `None` when nothing matches.
-    ///
-    /// Available only while no `.limit(..)` is set.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the query fails or the row cannot be decoded.
-    pub fn find_first(
-        self,
-    ) -> drizzle_core::error::Result<
-        Option<
-            <Rels as drizzle_core::query::BuildRow<
-                <T as drizzle_core::query::QueryTable>::PartialSelect,
-            >>::Row,
-        >,
-    >
-    where
-        T: drizzle_core::query::QueryTable,
-        <T as drizzle_core::query::QueryTable>::PartialSelect: drizzle_core::query::FromJsonObject,
-        Rels: drizzle_core::query::BuildRow<<T as drizzle_core::query::QueryTable>::PartialSelect>
-            + drizzle_core::query::RenderRelations<'a, PostgresValue<'a>>,
-        <Rels as drizzle_core::query::BuildStore>::Store: drizzle_core::query::DeserializeStore,
-    {
-        Ok(self.limit(1).find_many()?.into_iter().next())
-    }
-}
-
-// `TransactionBuilder<CTEInit>::select` and `.with` are now provided by
-// the shared `DrizzleBuilder` typestate impls (see
-// `crate::builder::postgres::common`).
-
-impl<'tx, 'q, S, Schema, State, Table, Mk, Rw, Grouped>
-    TransactionBuilder<'tx, '_, S, QueryBuilder<'q, Schema, State, Table, Mk, Rw, Grouped>, State>
-{
-    /// Runs the statement inside the transaction and returns the number of
-    /// rows it changed.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the server rejects the statement.
-    /// A server error aborts a PostgreSQL transaction: later statements fail,
-    /// and it rolls back instead of committing.
-    pub fn execute(self) -> drizzle_core::error::Result<u64>
-    where
-        State: builder::ExecutableState,
-    {
-        #[cfg(feature = "profiling")]
-        drizzle_core::drizzle_profile_scope!("postgres.sync", "tx_builder.execute");
-        let (sql_str, params) = self.builder.sql.build();
-        drizzle_core::drizzle_trace_query!(&sql_str, params.len());
-
-        #[cfg(feature = "profiling")]
-        drizzle_core::drizzle_profile_scope!("postgres.sync", "tx_builder.execute.db");
-        self.runner.run_execute(&sql_str, &params)
-    }
-
-    /// Runs the query inside the transaction and decodes every row into `R`.
-    ///
-    /// Reads see the transaction's own uncommitted writes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the query fails or a row cannot be decoded into
-    /// `R`.
-    ///
-    /// # Compile-time checks
-    ///
-    /// The call does not compile unless every column the query reads belongs to
-    /// a table in its `FROM`/`JOIN` list, `R` matches the selection (with
-    /// `Option<T>` wherever a value can be `NULL`), and, with `GROUP BY`, each
-    /// column in a selected tuple is grouped or aggregated.
-    pub fn all<R, Proof, AggProof>(self) -> drizzle_core::error::Result<Vec<R>>
-    where
-        State: builder::ExecutableState,
-        for<'r> Mk: drizzle_core::row::DecodeSelectedRef<&'r ::postgres::Row, R>
-            + drizzle_core::row::MarkerScopeValidFor<Proof>
-            + drizzle_core::row::StrictDecodeMarker
-            + drizzle_core::row::MarkerColumnCountValid<::postgres::Row, Rw, R, Proof>,
-        Mk: drizzle_core::row::MarkerAggValidFor<Grouped, AggProof>,
-    {
-        #[cfg(feature = "profiling")]
-        drizzle_core::drizzle_profile_scope!("postgres.sync", "tx_builder.all");
-        let (sql_str, params) = self.builder.sql.build();
-        drizzle_core::drizzle_trace_query!(&sql_str, params.len());
-
-        let rows = self.runner.run_query(&sql_str, &params)?;
-
-        let mut decoded = Vec::with_capacity(rows.len());
-        for row in &rows {
-            decoded.push(<Mk as drizzle_core::row::DecodeSelectedRef<
-                &::postgres::Row,
-                R,
-            >>::decode(row)?);
-        }
-        Ok(decoded)
-    }
-
-    /// Runs the query inside the transaction and returns its rows, decoded into
-    /// the row type the query infers from its selection as you iterate.
-    ///
-    /// Every row is fetched before this returns. Unlike [`all`](Self::all),
-    /// this method does not check scope or grouping at compile time.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the query fails. Decoding errors surface per row.
-    pub fn rows(self) -> drizzle_core::error::Result<Rows<Rw>>
-    where
-        State: builder::ExecutableState,
-        Rw: for<'r> TryFrom<&'r Row>,
-        for<'r> <Rw as TryFrom<&'r Row>>::Error: Into<drizzle_core::error::DrizzleError>,
-    {
-        #[cfg(feature = "profiling")]
-        drizzle_core::drizzle_profile_scope!("postgres.sync", "tx_builder.rows");
-        let (sql_str, params) = self.builder.sql.build();
-        drizzle_core::drizzle_trace_query!(&sql_str, params.len());
-
-        let rows = self.runner.run_query(&sql_str, &params)?;
-
-        Ok(Rows::new(rows))
-    }
-
-    /// Runs the query inside the transaction and decodes its single row into
-    /// `R`.
-    ///
-    /// Returns `None` when no row matches.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the query returns several rows,
-    /// when it fails, or when the row cannot be
-    /// decoded into `R`.
-    ///
-    /// # Compile-time checks
-    ///
-    /// The same checks as [`all`](Self::all).
-    pub fn get<R, Proof, AggProof>(
-        self,
-    ) -> drizzle_core::error::Result<drizzle_core::row::GetRow<Mk, Grouped, State, R>>
-    where
-        Mk: drizzle_core::row::QueryRows<Grouped, State>,
-        State: builder::ExecutableState,
-        for<'r> Mk: drizzle_core::row::DecodeSelectedRef<&'r ::postgres::Row, R>
-            + drizzle_core::row::MarkerScopeValidFor<Proof>
-            + drizzle_core::row::StrictDecodeMarker
-            + drizzle_core::row::MarkerColumnCountValid<::postgres::Row, Rw, R, Proof>,
-        Mk: drizzle_core::row::MarkerAggValidFor<Grouped, AggProof>,
-    {
-        #[cfg(feature = "profiling")]
-        drizzle_core::drizzle_profile_scope!("postgres.sync", "tx_builder.get");
-        let (sql_str, params) = self.builder.sql.build();
-        drizzle_core::drizzle_trace_query!(&sql_str, params.len());
-
-        let row = self.runner.run_query_opt(&sql_str, &params)?;
-
-        let row = row
-            .map(|row| {
-                <Mk as drizzle_core::row::DecodeSelectedRef<&::postgres::Row, R>>::decode(&row)
-            })
-            .transpose()?;
-        drizzle_core::row::first_row::<Mk, Grouped, State, R>(row)
-    }
-}
-
-// `ToSQL for TransactionBuilder` is now provided by the shared `DrizzleBuilder`
-// impl in `crate::builder::postgres::common`.
